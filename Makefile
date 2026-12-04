@@ -161,15 +161,15 @@ check: gemma4 gemma4-exact test_q40 test_kvarn test_metal_sim
 	./test_q40
 	./test_kvarn
 	./test_metal_sim
-	python3 tools/convert_gemma4.py --fixture --ram 8 --ctx 64 /tmp/g4fix
-	python3 tools/gemma4_check.py /tmp/g4fix
+	$(PYTHON) tools/convert_gemma4.py --fixture --ram 8 --ctx 64 /tmp/g4fix
+	$(PYTHON) tools/gemma4_check.py /tmp/g4fix
 	./gemma4-exact /tmp/g4fix --check            # engine vs oracle, must be ~1e-7
 	./gemma4-exact /tmp/g4fix --check --nobatch  # batch-union == sequential
 	./gemma4       /tmp/g4fix --check            # int8-activation build
 	./gemma4       /tmp/g4fix --check-gpu        # Metal vs CPU (no-op without Metal)
-	python3 tools/gemma4_mtp_fixture.py /tmp/g4mtp
-	python3 tools/convert_gemma4_mtp.py /tmp/g4mtp /tmp/g4fix
-	python3 tools/gemma4_mtp_check.py /tmp/g4fix /tmp/g4mtp   # MTP head vs HF
+	$(PYTHON) tools/gemma4_mtp_fixture.py /tmp/g4mtp
+	$(PYTHON) tools/convert_gemma4_mtp.py /tmp/g4mtp /tmp/g4fix
+	$(PYTHON) tools/gemma4_mtp_check.py /tmp/g4fix /tmp/g4mtp   # MTP head vs HF
 
 # lfm25 regression: the tokenizer against HF (or the in-file reference), and the
 # engine against a numpy oracle run on the DEQUANTISED container weights.

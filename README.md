@@ -55,6 +55,25 @@ make METAL=0
 make check
 ```
 
+### Checking synchronous Metal
+
+Metal remains opt-in. Run `./lfm25 . --check-gpu` (or substitute another engine)
+for the kernel shapes, f32-activation comparison and mapping-boundary check. A
+message saying there is no Metal device is a **skip**, not a pass. Dense weights
+and expert slots use page-sized allocations under `--metal`; only their logical
+bytes are accessible to kernels. Failed dense or slot mapping selects the CPU.
+
+For CLI, chat or server generations, set `COLI_METAL_STATS=1` and pass `--metal`.
+The report on stderr separates prefill from decode, including dispatches, commits,
+waits, activation bytes copied in both directions, and declined GPU matmuls.
+`enabled=0` means Metal did not stay enabled; zero declines alone is not evidence
+of GPU execution. Decode commits/token uses emitted tokens (including the first
+token sampled from prefill), not the number of decode forward calls.
+
+Regression hardware: Intel i7-8850H, 16 GiB, Radeon Pro 560X, macOS 15.8.3,
+stock `make` flags. All five `--check-gpu` runs passed on the generic synchronous
+path (4 KiB pages, pipeline width 64). This is not an M1 performance baseline.
+
 ## Get a model
 
 ## Model Conversion & Setup

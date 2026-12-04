@@ -336,7 +336,8 @@ static void manifest(M *m, const char *dir) {
     int fd = open(p, O_RDONLY);
     if (fd < 0) { perror(p); exit(1); }
     off_t sz = lseek(fd, 0, SEEK_END);
-    uint8_t *blob = xmalloc(sz);
+    size_t cap;
+    uint8_t *blob = gpu_weight_alloc(sz, &cap, g_use_gpu, xmalloc);
     lseek(fd, 0, SEEK_SET);
     for (off_t o = 0; o < sz;) {
         ssize_t r = pread(fd, blob + o, sz - o, o);
@@ -345,7 +346,7 @@ static void manifest(M *m, const char *dir) {
     }
     close(fd);
     m->dense = blob; m->dense_len = sz;
-    if (g_use_gpu && !gpu_map(blob, (size_t)sz)) {
+    if (g_use_gpu && !gpu_map(blob, (size_t)sz, cap)) {
         fprintf(stderr, "metal: could not map the dense blob; using CPU\n");
         g_use_gpu = 0;
     }
@@ -1650,7 +1651,8 @@ static MBuf *mtp_bufs(M *m) {
         int fd = open(p, O_RDONLY);
         if (fd < 0) { free(dd); return 0; }
         off_t sz = lseek(fd, 0, SEEK_END);
-        uint8_t *blob = xmalloc(sz);
+        size_t cap;
+        uint8_t *blob = gpu_weight_alloc(sz, &cap, g_use_gpu, xmalloc);
         for (off_t o = 0; o < sz;) {
             ssize_t r = pread(fd, blob + o, sz - o, o);
             if (r <= 0) { perror("read dflash.bin"); exit(1); }
@@ -1658,7 +1660,7 @@ static MBuf *mtp_bufs(M *m) {
         }
         close(fd);
         m->dflash_blob = blob;
-        if (g_use_gpu) gpu_map(blob, (size_t)sz);
+        if (g_use_gpu) gpu_map(blob, (size_t)sz, cap);
 
         m->dflash_fc = dense_bind(dd, ndense, blob, "fc");
         m->dflash_hidden_norm = dense_bind(dd, ndense, blob, "hidden_norm");
@@ -1862,7 +1864,8 @@ static int mtp_load(M *m, const char *dir) {
     int fd = open(p, O_RDONLY);
     if (fd < 0) { free(dd); return 0; }
     off_t sz = lseek(fd, 0, SEEK_END);
-    uint8_t *blob = xmalloc(sz);
+    size_t cap;
+    uint8_t *blob = gpu_weight_alloc(sz, &cap, g_use_gpu, xmalloc);
     for (off_t o = 0; o < sz;) {
         ssize_t r = pread(fd, blob + o, sz - o, o);
         if (r <= 0) { perror("read mtp.bin"); exit(1); }
@@ -1870,7 +1873,7 @@ static int mtp_load(M *m, const char *dir) {
     }
     close(fd);
     m->mtp_blob = blob;
-    if (g_use_gpu) gpu_map(blob, (size_t)sz);
+    if (g_use_gpu) gpu_map(blob, (size_t)sz, cap);
 
     m->mtp_embed = dense_bind(dd, ndense, blob, "embed_tokens");
     m->mtp_norm  = dense_bind(dd, ndense, blob, "norm");
@@ -2022,14 +2025,15 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
      * blob and the KV just allocated -- instead of the ones the conversion had to
      * assume (an f32 KV at the container's own ctx). */
     if (ram_gb > 0) {
+        int64_t slot_bytes = g_use_gpu ? gpu_capacity(m->esz) : (size_t)m->esz;
         int64_t scratch = 192 << 20;
         int64_t avail = (int64_t)(ram_gb * (double)(1LL << 30))
                       - (int64_t)m->dense_len - (int64_t)kvb - scratch;
-        int64_t per = avail > 0 ? (avail / (int64_t)m->esz) / c->n_layers : 0;
+        int64_t per = avail > 0 ? (avail / slot_bytes) / c->n_layers : 0;
         if (per > c->n_experts) per = c->n_experts;
         if (per < c->topk) {
             double min_gb = ((double)m->dense_len + (double)kvb + (double)scratch
-                             + (double)c->topk * c->n_layers * (double)m->esz)
+                             + (double)c->topk * c->n_layers * (double)slot_bytes)
                             / (double)(1LL << 30);
             fprintf(stderr, "--ram %g GB leaves room for %lld experts per layer, below "
                     "topk=%d: this model needs %.2f GB at this context%s\n",
@@ -2041,7 +2045,7 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
         fprintf(stderr, "ram: %g GB budget -> %d slots/layer "
                 "(dense %.0f MiB + kv %.0f MiB + cache %.0f MiB)\n",
                 ram_gb, c->slots_per_layer, m->dense_len / 1048576.0, kvb / 1048576.0,
-                (double)c->slots_per_layer * c->n_layers * (double)m->esz / 1048576.0);
+                (double)c->slots_per_layer * c->n_layers * (double)slot_bytes / 1048576.0);
     }
     if (c->slots_per_layer < c->topk) {
         fprintf(stderr, "slots_per_layer=%d < topk=%d: raise --ram\n",
@@ -2053,11 +2057,12 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
         m->slots = calloc(ns, sizeof(Slot));
         for (size_t i = 0; i < ns; i++) {
             m->slots[i].eid = -1;
-            m->slots[i].buf = xmalloc(m->esz);
+            size_t cap;
+            m->slots[i].buf = gpu_weight_alloc(m->esz, &cap, g_use_gpu, xmalloc);
             /* Map each slot once, up front. Slots are reused for different experts,
              * and the mapping stays valid for the whole run: the streaming layer
              * overwrites the bytes, never the address. */
-            if (g_use_gpu && !gpu_map(m->slots[i].buf, m->esz)) {
+            if (g_use_gpu && !gpu_map(m->slots[i].buf, m->esz, cap)) {
                 fprintf(stderr, "metal: could not map expert slots; using CPU\n");
                 g_use_gpu = 0;
             }
@@ -2322,6 +2327,7 @@ static int check_gpu(void) {
         printf("no Metal device (or built without COLI_METAL) -- nothing to check\n");
         return 0;
     }
+    if (!gpu_check_bounds()) return 1;
     printf("metal device: %s\n\n", gpu_name());
     struct { int O, I; const char *what; } shp[] = {
         {4096, 2816, "q_proj (sliding)"},
@@ -2335,7 +2341,8 @@ static int check_gpu(void) {
     for (unsigned t = 0; t < sizeof shp / sizeof *shp; t++) {
         int O = shp[t].O, I = shp[t].I;
         size_t wb = (size_t)O * q40_row_bytes(I);
-        uint8_t *W = xmalloc((wb + 4095) & ~(size_t)4095);
+        size_t cap;
+        uint8_t *W = gpu_weight_alloc(wb, &cap, 1, xmalloc);
         float *x = xmalloc(sizeof(float) * I);
         float *yg = xmalloc(sizeof(float) * O), *yc = xmalloc(sizeof(float) * O);
 
@@ -2344,11 +2351,13 @@ static int check_gpu(void) {
             r = r * 6364136223846793005ULL + 1442695040888963407ULL;
             W[i] = (uint8_t)(r >> 40);
         }
+        /* Random payloads, but finite fp16 scales in every block. */
+        for (size_t i = 1; i < wb; i += 18) W[i] = 0x30 | (W[i] & 3);
         for (int i = 0; i < I; i++) {
             r = r * 6364136223846793005ULL + 1442695040888963407ULL;
             x[i] = (float)((int64_t)(r >> 40) - 8388608) / 8388608.0f;
         }
-        if (!gpu_map(W, wb)) { printf("  %-18s gpu_map FAILED\n", shp[t].what); fail = 1; goto next; }
+        if (!gpu_map(W, wb, cap)) { printf("  %-18s gpu_map FAILED\n", shp[t].what); fail = 1; goto next; }
         if (!gpu_q40_matmul(yg, W, x, O, I, 1)) {
             printf("  %-18s gpu_q40_matmul DECLINED\n", shp[t].what); fail = 1; goto next;
         }
@@ -2358,6 +2367,7 @@ static int check_gpu(void) {
         double worst = 0, mag = 0;
         for (int o = 0; o < O; o++) {
             double d = fabs(yg[o] - yc[o]);
+            if (!isfinite(d)) { worst = INFINITY; break; }
             if (d > worst) worst = d;
             if (fabs(yc[o]) > mag) mag = fabs(yc[o]);
         }
@@ -2366,7 +2376,7 @@ static int check_gpu(void) {
                shp[t].what, O, I, rel, rel < 1e-4 ? "ok" : "MISMATCH");
         if (rel >= 1e-4) fail = 1;
     next:
-        free(W); free(x); free(yg); free(yc);
+        gpu_unmap(W); free(W); free(x); free(yg); free(yc);
     }
     printf("\n%s\n", fail ? "GPU CHECK FAILED -- run with --no-metal" : "GPU CHECK PASSED");
     return fail;
@@ -3229,6 +3239,7 @@ static int g4_serve_chat(G4ServerContext *ctx, int fd, jval *root) {
     while (common < ctx->cached_len && common < np && ctx->cached_ids[common] == ids[common]) common++;
     /* Timed over the tokens actually pushed through the model, so a prompt served mostly
      * from the cached prefix does not report an inflated prefill rate. */
+    GpuCounts gpu_start = gpu_counts();
     MoeCounts cache_start = {m->hit, m->miss};
     int prefilled; double t_prefill = samosa_now();
     if (common == np && np > 0) {
@@ -3239,6 +3250,7 @@ static int g4_serve_chat(G4ServerContext *ctx, int fd, jval *root) {
         prefilled = np - common;
         forward(m, ids + common, np - common, common, logits, 1, ctx->buffers);
     }
+    GpuCounts gpu_split = gpu_counts();
     MoeCounts cache_split = {m->hit, m->miss};
     t_prefill = samosa_now() - t_prefill;
     samosa_keepalive_stop(&keepalive);
@@ -3327,6 +3339,7 @@ static int g4_serve_chat(G4ServerContext *ctx, int fd, jval *root) {
         ok=ok&&n>0&&g4_string_append(&body,suffix,(size_t)n)&&samosa_http_headers(fd,200,"application/json",body.len,NULL)&&samosa_send_all(fd,body.data,body.len);
         free(body.data); (void)ok;
     }
+    gpu_report(gpu_start, gpu_split, generated, g_use_gpu);
     moe_log_cache(stderr, cache_start, cache_split, (MoeCounts){m->hit, m->miss});
     samosa_log_generation(prefilled, t_prefill, generated, t_decode);
     oai_tool_calls_free(&calls); free(leading.data);
@@ -3797,6 +3810,7 @@ int main(int argc, char **argv) {
         double tpre = 0;
 
         for (;;) {
+            GpuCounts gpu_start = gpu_counts();
             MoeCounts cache_start = {m.hit, m.miss};
             if (interactive) {
                 /* Use a positional prompt as the first turn when --chat is explicit;
@@ -3869,6 +3883,7 @@ int main(int argc, char **argv) {
                 tpre = now() - t0p;
             }
 
+            GpuCounts gpu_split = gpu_counts();
             MoeCounts cache_split = {m.hit, m.miss};
             char piece[512];
             int n = 0, steps = 0, acc_tot = 0;
@@ -4059,6 +4074,7 @@ int main(int argc, char **argv) {
 
             free(dlog); free(dbuf); free(mlog); free(mbuf);
 
+            gpu_report(gpu_start, gpu_split, n, g_use_gpu);
             moe_log_cache(interactive ? stderr : stdout, cache_start, cache_split, (MoeCounts){m.hit, m.miss});
             if (!interactive) break;
         }

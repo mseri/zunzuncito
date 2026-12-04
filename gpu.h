@@ -17,7 +17,7 @@
  *     the loop, and the ~400 GB/s of unified memory bandwidth beats the CPU's ~100.
  * Expect little from it during 4 GB decode.
  *
- * Expert slots and the dense blob are page-aligned (posix_memalign, 4096) and wrapped
+ * Expert slots and the dense blob are aligned to the runtime page size and wrapped
  * with newBufferWithBytesNoCopy, so the GPU reads the same pages the streaming cache
  * filled. There is no host->device copy anywhere in the hot path; one would cost more
  * than the matmul saves.
@@ -51,6 +51,10 @@
 #define GPU_FMT_TQ2 3
 #define GPU_FMT_Q4A 4
 
+typedef struct {
+    unsigned long long dispatches, commits, waits, activation_bytes, fallbacks;
+} GpuCounts;
+
 #ifdef COLI_METAL
 
 #ifdef __cplusplus
@@ -63,10 +67,14 @@ void gpu_shutdown(void);
 int  gpu_ready(void);
 const char *gpu_name(void);
 
-/* Register a host allocation as a GPU-visible buffer with NO copy.
- * `p` must be page-aligned and `n` a whole number of pages (xmalloc guarantees the
- * former). Returns 0 on failure, in which case the caller must stay on the CPU. */
-int  gpu_map(const void *p, size_t n);
+/* Only mapped weights need a page-multiple allocation. n stays logical. */
+size_t gpu_capacity(size_t n);
+void *gpu_alloc(size_t n, size_t *capacity);
+int gpu_map(const void *p, size_t n, size_t capacity);
+void gpu_unmap(const void *p);
+int gpu_check_bounds(void);
+GpuCounts gpu_counts(void);
+void gpu_report(GpuCounts start, GpuCounts split, int generated, int enabled);
 
 /* y[S,O] = W[O,I] (q4_0) * x[S,I] (f32), row-major, I % 32 == 0.
  * W must lie inside a previously gpu_map'd region. Returns 0 if it could not run,
@@ -95,7 +103,15 @@ static inline int  gpu_init(void)        { return 0; }
 static inline void gpu_shutdown(void)    { }
 static inline int  gpu_ready(void)       { return 0; }
 static inline const char *gpu_name(void) { return "none"; }
-static inline int  gpu_map(const void *p, size_t n) { (void)p; (void)n; return 0; }
+static inline size_t gpu_capacity(size_t n) { return n; }
+static inline void *gpu_alloc(size_t n, size_t *capacity) { (void)n; *capacity = 0; return NULL; }
+static inline int gpu_map(const void *p, size_t n, size_t c) { (void)p; (void)n; (void)c; return 0; }
+static inline void gpu_unmap(const void *p) { (void)p; }
+static inline int gpu_check_bounds(void) { return 0; }
+static inline GpuCounts gpu_counts(void) { GpuCounts c = {0}; return c; }
+static inline void gpu_report(GpuCounts a, GpuCounts b, int n, int enabled) {
+    (void)a; (void)b; (void)n; (void)enabled;
+}
 static inline int  gpu_q40_matmul(float *y, const uint8_t *W, const float *x,
                                   int O, int I, int S) {
     (void)y; (void)W; (void)x; (void)O; (void)I; (void)S; return 0;
@@ -105,5 +121,14 @@ static inline int  gpu_matmul(int fmt, float *y, const uint8_t *W, const float *
     (void)fmt; (void)y; (void)W; (void)x; (void)O; (void)I; (void)S; return 0;
 }
 #endif /* COLI_METAL */
+
+/* If page allocation fails, preserve the normal CPU allocation; capacity zero
+ * tells gpu_map not to expose those bytes to Metal. */
+static inline void *gpu_weight_alloc(size_t n, size_t *cap, int enabled,
+                                     void *(*cpu_alloc)(size_t)) {
+    *cap = 0;
+    void *p = enabled ? gpu_alloc(n, cap) : NULL;
+    return p ? p : cpu_alloc(n);
+}
 
 #endif /* COLI_GPU_H */

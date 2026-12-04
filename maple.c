@@ -299,7 +299,8 @@ static void manifest(M *m, const char *dir) {
     int fd = open(p, O_RDONLY);
     if (fd < 0) { perror(p); exit(1); }
     off_t sz = lseek(fd, 0, SEEK_END);
-    uint8_t *blob = xmalloc(sz);
+    size_t cap;
+    uint8_t *blob = gpu_weight_alloc(sz, &cap, g_use_gpu, xmalloc);
     lseek(fd, 0, SEEK_SET);
     for (off_t o = 0; o < sz;) {
         ssize_t r = pread(fd, blob + o, sz - o, o);
@@ -308,7 +309,7 @@ static void manifest(M *m, const char *dir) {
     }
     close(fd);
     m->dense = blob; m->dense_len = sz;
-    if (g_use_gpu && !gpu_map(blob, (size_t)sz)) {
+    if (g_use_gpu && !gpu_map(blob, (size_t)sz, cap)) {
         fprintf(stderr, "metal: could not map the dense blob; using CPU\n");
         g_use_gpu = 0;
     }
@@ -1280,14 +1281,15 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
      * tools/convert_maple.py against figures now known -- the resident dense blob and
      * the KV just allocated. */
     if (ram_gb > 0) {
+        int64_t slot_bytes = g_use_gpu ? gpu_capacity(m->esz) : (size_t)m->esz;
         int64_t scratch = 192 << 20;
         int64_t avail = (int64_t)(ram_gb * (double)(1LL << 30))
                       - (int64_t)m->dense_len - (int64_t)kvb - scratch;
-        int64_t per = avail > 0 ? (avail / m->esz) / c->n_layers : 0;
+        int64_t per = avail > 0 ? (avail / slot_bytes) / c->n_layers : 0;
         if (per > c->n_experts) per = c->n_experts;
         if (per < c->topk) {
             double min_gb = ((double)m->dense_len + (double)kvb + (double)scratch
-                             + (double)c->topk * c->n_layers * m->esz) / (double)(1LL << 30);
+                             + (double)c->topk * c->n_layers * slot_bytes) / (double)(1LL << 30);
             fprintf(stderr, "--ram %g GB leaves room for %lld experts per layer, "
                     "below topk=%d: this model needs %.2f GB at this context\n",
                     ram_gb, (long long)per, c->topk, min_gb);
@@ -1298,7 +1300,7 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
                 "(dense %.0f MiB + kv %.0f MiB + cache %.0f MiB)\n",
                 ram_gb, c->slots_per_layer, m->dense_len / 1048576.0,
                 kvb / 1048576.0,
-                (double)c->slots_per_layer * c->n_layers * m->esz / 1048576.0);
+                (double)c->slots_per_layer * c->n_layers * slot_bytes / 1048576.0);
     } else if (ctx_override > 0 && c->ctx > ctx_planned) {
         fprintf(stderr, "note: --ctx %d exceeds the container's plan of %d; pass "
                 "--ram to re-plan the expert cache against the larger KV\n",
@@ -1316,10 +1318,11 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
             for (int i = 0; i < c->slots_per_layer; i++) {
                 Slot *s = &m->slots[(size_t)l * c->slots_per_layer + i];
                 s->eid = -1;
-                s->buf = xmalloc(m->esz);
+                size_t cap;
+                s->buf = gpu_weight_alloc(m->esz, &cap, g_use_gpu, xmalloc);
                 /* Map each slot once, up front: the streaming layer overwrites the
                  * bytes but never the address, so the mapping stays valid all run. */
-                if (g_use_gpu && !gpu_map(s->buf, (size_t)m->esz)) {
+                if (g_use_gpu && !gpu_map(s->buf, (size_t)m->esz, cap)) {
                     fprintf(stderr, "metal: could not map expert slots; using CPU\n");
                     g_use_gpu = 0;
                 }
@@ -1883,6 +1886,7 @@ static int mp_serve_chat(MapleServerContext *ctx, int fd, jval *root) {
     while (common < ctx->cached_len && common < np && ctx->cached_ids[common] == ids[common]) common++;
     /* Timed over the tokens actually pushed through the model, so a prompt served mostly
      * from the cached prefix does not report an inflated prefill rate. */
+    GpuCounts gpu_start = gpu_counts();
     MoeCounts cache_start = {m->hit, m->miss};
     int prefilled = np; double t_prefill = samosa_now();
     if (common > 0 && common == ctx->cached_len && common < np) {
@@ -1891,6 +1895,7 @@ static int mp_serve_chat(MapleServerContext *ctx, int fd, jval *root) {
     }
     else
         forward(m, ids, np, 0, logits, 1, ctx->buffers);
+    GpuCounts gpu_split = gpu_counts();
     MoeCounts cache_split = {m->hit, m->miss};
     t_prefill = samosa_now() - t_prefill;
     samosa_keepalive_stop(&keepalive);
@@ -1995,6 +2000,7 @@ static int mp_serve_chat(MapleServerContext *ctx, int fd, jval *root) {
         ok=ok&&n>0&&mp_string_append(&body,suffix,(size_t)n)&&samosa_http_headers(fd,200,"application/json",body.len,NULL)&&samosa_send_all(fd,body.data,body.len);
         free(body.data); (void)ok;
     }
+    gpu_report(gpu_start, gpu_split, generated, g_use_gpu);
     moe_log_cache(stderr, cache_start, cache_split, (MoeCounts){m->hit, m->miss});
     samosa_log_generation(prefilled, t_prefill, generated, t_decode);
     oai_tool_calls_free(&calls); free(leading.data);
@@ -2068,6 +2074,7 @@ static int check_gpu(void) {
         printf("no Metal device (or built without COLI_METAL) -- nothing to check\n");
         return 0;
     }
+    if (!gpu_check_bounds()) return 1;
     printf("metal device: %s\n\n", gpu_name());
     struct { int fmt, O, I; const char *what; } shp[] = {
         {FMT_TQ2, 2048, 2048, "square proj (tq2)"},
@@ -2082,7 +2089,8 @@ static int check_gpu(void) {
         int fmt = shp[t].fmt, O = shp[t].O, I = shp[t].I;
         size_t wb = (size_t)(fmt == FMT_TQ2 ? tq2_tensor_bytes(O, I)
                                             : q4a_tensor_bytes(O, I));
-        uint8_t *Wt = xmalloc((wb + 4095) & ~(size_t)4095);
+        size_t cap;
+        uint8_t *Wt = gpu_weight_alloc(wb, &cap, 1, xmalloc);
         float *x  = xmalloc(sizeof(float) * I);
         float *yg = xmalloc(sizeof(float) * O), *yc = xmalloc(sizeof(float) * O);
 
@@ -2112,7 +2120,7 @@ static int check_gpu(void) {
         #undef NEXT
 
         W w = { fmt, O, I, Wt, (const float *)Wt };
-        if (!gpu_map(Wt, wb)) {
+        if (!gpu_map(Wt, wb, cap)) {
             printf("  %-24s gpu_map FAILED\n", shp[t].what); fail = 1; goto next;
         }
         if (!gpu_matmul(fmt, yg, Wt, x, O, I, 1)) {
@@ -2123,7 +2131,8 @@ static int check_gpu(void) {
         double worst = 0, mag = 0;
         for (int o = 0; o < O; o++) {
             double d = fabs((double)yg[o] - (double)yc[o]);
-            if (!(d <= worst)) worst = d;         /* NaN-safe: a NaN lands here */
+            if (!isfinite(d)) { worst = INFINITY; break; }
+            if (d > worst) worst = d;
             if (fabs(yc[o]) > mag) mag = fabs(yc[o]);
         }
         double rel = worst / (mag + 1e-9);
@@ -2131,7 +2140,7 @@ static int check_gpu(void) {
                shp[t].what, O, I, rel, rel < 1e-4 ? "ok" : "MISMATCH");
         if (!(rel < 1e-4)) fail = 1;
     next:
-        free(Wt); free(x); free(yg); free(yc);
+        gpu_unmap(Wt); free(Wt); free(x); free(yg); free(yc);
     }
     printf("\n%s\n", fail ? "GPU CHECK FAILED -- do not pass --metal" : "GPU CHECK PASSED");
     return fail;
@@ -2436,6 +2445,7 @@ int main(int argc, char **argv) {
         double tpre = 0;
 
         for (;;) {
+            GpuCounts gpu_start = gpu_counts();
             MoeCounts cache_start = {m.hit, m.miss};
             if (interactive) {
                 char line[4096];
@@ -2488,6 +2498,7 @@ int main(int argc, char **argv) {
                 tpre = now() - t0p;
             }
 
+            GpuCounts gpu_split = gpu_counts();
             MoeCounts cache_split = {m.hit, m.miss};
             char piece[512];
             int n = 0;
@@ -2549,6 +2560,7 @@ int main(int argc, char **argv) {
                 pin_save(&m);
             }
 
+            gpu_report(gpu_start, gpu_split, n, g_use_gpu);
             moe_log_cache(interactive ? stderr : stdout, cache_start, cache_split, (MoeCounts){m.hit, m.miss});
             if (!interactive) break;
         }

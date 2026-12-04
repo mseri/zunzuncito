@@ -295,6 +295,22 @@ static int g_nmap = 0;
 static id<MTLBuffer> g_x = nil, g_y = nil;
 static size_t g_xcap = 0, g_ycap = 0;
 
+static bool profile;
+static GpuCounts counts;
+GpuCounts gpu_counts(void) { return counts; }
+void gpu_report(GpuCounts start, GpuCounts split, int generated, int enabled) {
+    if (!profile) return;
+    auto phase = [](const char *name, GpuCounts a, GpuCounts b) {
+        fprintf(stderr, "metal %s: dispatches=%llu commits=%llu waits=%llu activation_bytes=%llu fallbacks=%llu\n",
+                name, b.dispatches-a.dispatches, b.commits-a.commits, b.waits-a.waits,
+                b.activation_bytes-a.activation_bytes, b.fallbacks-a.fallbacks);
+    };
+    phase("prefill", start, split);
+    phase("decode", split, counts);
+    fprintf(stderr, "metal: enabled=%d generated=%d decode commits/token=%.2f\n", enabled, generated,
+            generated ? (double)(counts.commits-split.commits)/generated : 0.0);
+}
+
 int gpu_init(void) {
     if (g_ok) return 1;
     @autoreleasepool {
@@ -348,6 +364,10 @@ int gpu_init(void) {
             g_dev = nil; g_pipe = nil; g_pipe8 = nil; g_pipet = nil; g_pipea = nil;
             return 0;
         }
+        profile = getenv("COLI_METAL_STATS") != NULL;
+        if (profile) fprintf(stderr, "metal: device=%s page=%d pipeline widths q40/q80/tq2/q4a=%lu/%lu/%lu/%lu\n",
+            g_name, getpagesize(), (unsigned long)[g_pipe threadExecutionWidth], (unsigned long)[g_pipe8 threadExecutionWidth],
+            (unsigned long)[g_pipet threadExecutionWidth], (unsigned long)[g_pipea threadExecutionWidth]);
         g_ok = 1;
         return 1;
     }
@@ -363,34 +383,58 @@ void gpu_shutdown(void) {
 int gpu_ready(void)        { return g_ok; }
 const char *gpu_name(void) { return g_name; }
 
-int gpu_map(const void *p, size_t n) {
-    if (!g_ok || g_nmap >= GPU_MAXMAP || !p || !n) return 0;
+size_t gpu_capacity(size_t n) {
+    size_t mask = (size_t)getpagesize() - 1;
+    return n > SIZE_MAX - mask ? 0 : (n + mask) & ~mask;
+}
+
+void *gpu_alloc(size_t n, size_t *capacity) {
+    void *p = NULL;
+    *capacity = gpu_capacity(n);
+    if (!*capacity || posix_memalign(&p, getpagesize(), *capacity)) {
+        *capacity = 0;
+        return NULL;
+    }
+    return p;
+}
+
+static int map_error(const char *reason) {
+    fprintf(stderr, "metal: %s page=%d: %s\n", g_name, getpagesize(), reason);
+    return 0;
+}
+
+int gpu_map(const void *p, size_t n, size_t len) {
+    size_t pg = (size_t)getpagesize();
+    if (!g_ok || g_nmap >= GPU_MAXMAP) return map_error("mapping unavailable or table full");
+    if (!p || !n || n > len || (uintptr_t)p % pg || len % pg)
+        return map_error("missing or invalid page-backed allocation");
     @autoreleasepool {
-        /* newBufferWithBytesNoCopy needs a page-aligned pointer and a page-multiple
-         * length. Our allocator (posix_memalign, 4096) guarantees the alignment;
-         * round the length up. The GPU then reads the same pages the expert cache
-         * streamed into, with no host->device copy anywhere in the hot path. */
-        size_t pg = (size_t)getpagesize();
-        if ((uintptr_t)p & (uintptr_t)(pg - 1)) return 0;
-        size_t len = (n + pg - 1) & ~(pg - 1);
         id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:(void *)p
                                                    length:len
                                                   options:MTLResourceStorageModeShared
                                               deallocator:nil];
-        if (!b) return 0;
+        if (!b) return map_error("newBufferWithBytesNoCopy failed");
         g_map[g_nmap].base = (const uint8_t *)p;
-        g_map[g_nmap].len  = len;
+        g_map[g_nmap].len  = n;
         g_map[g_nmap].buf  = b;
         g_nmap++;
         return 1;
     }
 }
 
+void gpu_unmap(const void *p) {
+    for (int i = 0; i < g_nmap; ++i) if (g_map[i].base == p) {
+        [g_map[i].buf release];
+        g_map[i] = g_map[--g_nmap];
+        break;
+    }
+}
+
 static id<MTLBuffer> find_map(const uint8_t *p, size_t need, size_t *off) {
     for (int i = 0; i < g_nmap; i++) {
-        const uint8_t *b = g_map[i].base;
-        if (p >= b && (size_t)(p - b) + need <= g_map[i].len) {
-            *off = (size_t)(p - b);
+        uintptr_t delta = (uintptr_t)p - (uintptr_t)g_map[i].base;
+        if (delta <= g_map[i].len && need <= g_map[i].len - delta) {
+            *off = delta;
             return g_map[i].buf;
         }
     }
@@ -407,9 +451,9 @@ static int ensure(id<MTLBuffer> *buf, size_t *cap, size_t need) {
     return 1;
 }
 
-int gpu_matmul(int fmt, float *y, const uint8_t *W, const float *x,
+static int run_matmul(int fmt, float *y, const uint8_t *W, const float *x,
                int O, int I, int S) {
-    if (!g_ok || (I & 31) || O <= 0 || S <= 0) return 0;
+    if (!g_ok || I <= 0 || (I & 31) || O <= 0 || S <= 0) return 0;
 
     /* pipeline, plus how many bytes of `W` the kernel will touch. tq2 is the odd one
      * out on both counts: its groups are 64 wide, and the tensor carries O row scales
@@ -446,6 +490,8 @@ int gpu_matmul(int fmt, float *y, const uint8_t *W, const float *x,
 
         id<MTLCommandBuffer> cb = [g_q commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        if (profile) counts.activation_bytes += xn;
+        if (!e) return 0;
         [e setComputePipelineState:pipe];
         [e setBuffer:wb  offset:off atIndex:0];
         [e setBuffer:g_x offset:0   atIndex:1];
@@ -457,13 +503,38 @@ int gpu_matmul(int fmt, float *y, const uint8_t *W, const float *x,
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)O, (NSUInteger)S, 1)
           threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [e endEncoding];
+        if (profile) { counts.dispatches++; counts.commits++; counts.waits++; }
         [cb commit];
         [cb waitUntilCompleted];
 
         if ([cb status] != MTLCommandBufferStatusCompleted) return 0;
         memcpy(y, [g_y contents], yn);
+        if (profile) counts.activation_bytes += yn;
         return 1;
     }
+}
+
+int gpu_matmul(int fmt, float *y, const uint8_t *W, const float *x, int O, int I, int S) {
+    int ok = run_matmul(fmt, y, W, x, O, I, S);
+    if (profile && !ok) counts.fallbacks++;
+    return ok;
+}
+
+int gpu_check_bounds(void) {
+    size_t page = getpagesize(), cap, logical = page + 18;
+    uint8_t *w = (uint8_t *)gpu_alloc(logical, &cap);
+    if (!w) return 0;
+    memset(w, 0, cap);
+    w[page+1] = 0x3c;             /* final block: fp16 scale 1, all weights -8 */
+    float x[32] = {}, y = 0;
+    x[31] = 1;
+    int ok = gpu_capacity(SIZE_MAX) == 0 && gpu_map(w, logical, cap)
+             && run_matmul(GPU_FMT_Q40, &y, w+page, x, 1, 32, 1) && y == -8
+             && !run_matmul(GPU_FMT_Q40, &y, w+page+4, x, 1, 32, 1);
+    gpu_unmap(w);
+    free(w);
+    fprintf(stderr, "metal: logical mapping bounds %s\n", ok ? "ok" : "FAILED");
+    return ok;
 }
 
 int gpu_q40_matmul(float *y, const uint8_t *W, const float *x, int O, int I, int S) {
