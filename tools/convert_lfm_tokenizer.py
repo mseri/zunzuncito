@@ -147,10 +147,18 @@ def main():
     pt = d.get("pre_tokenizer") or {}
     subs = pt.get("pretokenizers", [pt]) if pt.get("type") == "Sequence" else [pt]
     kinds = [s.get("type") for s in subs]
-    if kinds != ["Split", "ByteLevel"]:
+    # MiniCPM5 first isolates digit groups, then applies the ordinary regex
+    # inside each remaining segment (including its end-of-segment lookahead).
+    isolated_digits = (kinds == ['Split', 'Split', 'ByteLevel'] and
+                       subs[0].get('pattern') == {'Regex': r'\p{N}{1,3}'} and
+                       subs[1].get('pattern') == {'Regex': _PATTERN_TEMPLATE % '+'} and
+                       all(s.get('behavior') == 'Isolated' and not s.get('invert') for s in subs[:2]))
+    if isolated_digits:
+        subs = subs[1:]
+    elif kinds != ["Split", "ByteLevel"]:
         sys.exit(f"expected pre_tokenizer Split+ByteLevel, got {kinds}")
     pattern = subs[0].get("pattern", {}).get("Regex", "")
-    dmax = digit_run(pattern)
+    dmax = 3 if isolated_digits else digit_run(pattern)
     if dmax is None:
         sys.exit(f"unexpected split pattern: {pattern!r}")
     if subs[1].get("add_prefix_space"):
@@ -225,6 +233,8 @@ def main():
     bos = find_id("<|startoftext|>")
     if bos < 0:
         bos = find_id("<|endoftext|>")
+    if isolated_digits:
+        bos = find_id('<s>')
     eos = find_id("<|im_end|>")
     if eos < 0:
         eos = find_id("<|role_end|>")
@@ -233,7 +243,7 @@ def main():
     nr = category_ranges("N")
 
     with open(a.out, "wb") as f:
-        f.write(b"LFT2")
+        f.write(b"LFT3" if isolated_digits else b"LFT2")
         f.write(struct.pack("<IIIIIIiiiI", len(toks), len(merges), len(special),
                             len(lr), len(nr), ignore_merges, bos, eos, dmax,
                             len(qr)))

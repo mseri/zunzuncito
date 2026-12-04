@@ -216,10 +216,8 @@ class Dense:
 def plan(cfg, dense_bytes, esz_by_layer, ctx, ram_gb, kv=None):
     """slots/layer for the per-layer LRU expert cache under a RAM budget.
 
-    Only the MoE layers hold experts, and with a mixed precision gradient their
-    expert size differs per layer, so the cache is sized off the LARGEST -- a single
-    slots/layer number that is safe everywhere beats a per-layer one that is only
-    correct on average.
+    The slot count is uniform but the allocation size is per layer. One more
+    slot in every layer costs sum(esz_by_layer), even with mixed precision.
     """
     NE = cfg["n_experts"]
     moe = [li for li, e in enumerate(esz_by_layer) if e]
@@ -248,19 +246,17 @@ def plan(cfg, dense_bytes, esz_by_layer, ctx, ram_gb, kv=None):
 
     scratch = 192 << 20
     avail = int(ram_gb * (1 << 30)) - dense_bytes - kvbytes - convstate - scratch
-    per = min(NE, max(0, avail // esz_max) // max(1, nmoe)) if esz_max else NE
-    total = sum(esz_by_layer[li] * NE for li in moe)
-    # Budgeted against the largest expert so the plan holds on every layer, but
-    # reported at the true per-layer sizes: otherwise a mixed-precision container
-    # claims a cache bigger than the expert set it is caching.
-    cache = int(per) * sum(esz_by_layer[li] for li in moe)
+    slot_bytes = sum(esz_by_layer)
+    per = min(NE, max(0, avail // slot_bytes)) if slot_bytes else NE
+    total = NE * slot_bytes
+    cache = per * slot_bytes
     return {
         "expert_bytes_max": esz_max, "dense_bytes": dense_bytes, "kv_bytes": kvbytes,
         "slots_per_layer": int(per), "cache_bytes": cache,
         "total_expert_bytes": total, "n_moe_layers": nmoe,
         "ok": per >= cfg["topk"],
         "min_ram_gb": (dense_bytes + kvbytes + convstate + scratch
-                       + cfg["topk"] * nmoe * esz_max) / (1 << 30),
+                       + cfg["topk"] * slot_bytes) / (1 << 30),
     }
 
 

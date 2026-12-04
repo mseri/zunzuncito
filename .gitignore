@@ -8,6 +8,10 @@ gemma4
 gemma4-exact
 lfm25
 lfm25-exact
+/minicpm5
+/minicpm5-exact
+/minicpm5-ct/
+/test_minicpm5_sampling
 maple
 maple-exact
 test_kvarn

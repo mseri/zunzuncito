@@ -314,9 +314,10 @@ def plan(cfg, dense_bytes, esz_by_layer, ctx, ram_gb):
 
     scratch = 192 << 20
     avail = int(ram_gb * (1 << 30)) - dense_bytes - kvbytes - kda_state - scratch
-    per = min(NE, max(0, avail // esz_max) // max(1, nmoe)) if esz_max else NE
-    total = sum(esz_by_layer[li] * NE for li in moe)
-    cache = int(per) * sum(esz_by_layer[li] for li in moe)
+    slot_bytes = sum(esz_by_layer)
+    per = min(NE, max(0, avail // slot_bytes)) if slot_bytes else NE
+    total = NE * slot_bytes
+    cache = per * slot_bytes
     return {
         "expert_bytes_max": esz_max, "dense_bytes": dense_bytes, "kv_bytes": kvbytes,
         "kda_state_bytes": kda_state,
@@ -324,7 +325,7 @@ def plan(cfg, dense_bytes, esz_by_layer, ctx, ram_gb):
         "total_expert_bytes": total, "n_moe_layers": nmoe,
         "ok": per >= cfg["topk"],
         "min_ram_gb": (dense_bytes + kvbytes + kda_state + scratch
-                       + cfg["topk"] * nmoe * esz_max) / (1 << 30),
+                       + cfg["topk"] * slot_bytes) / (1 << 30),
     }
 
 

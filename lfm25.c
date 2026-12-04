@@ -43,12 +43,18 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#include "q40.h"
+#include "moe_runtime.h"
 #include "lfmtok.h"
 #include "kvarn.h"
 #include "gpu.h"
 #include "openai_json.h"
 #include "openai_http.h"
+
+#ifndef MODEL_BOS
+#define MODEL_BOS "<|startoftext|>"
+#define MODEL_EOS "<|endoftext|>"
+#define MODEL_ID "lfm2.5-8b-a1b"
+#endif
 
 #define MAXL 64
 #define MAXTOPK 16
@@ -81,6 +87,9 @@ typedef struct { int fmt; int O, I; const uint8_t *q; const float *f; } W;
 typedef struct {
     W operator_norm, ffn_norm;
     W q_proj, k_proj, v_proj, o_proj, q_norm, k_norm;   /* attention layers */
+#ifdef MINICPM5
+    W attn_gate;
+#endif
     W conv_in, conv_w, conv_out;                        /* conv layers */
     W mlp_gate, mlp_up, mlp_down;                       /* dense layers (0..ND-1) */
     W router, expert_bias;                              /* MoE layers */
@@ -91,6 +100,7 @@ typedef struct { int eid; uint64_t used; uint8_t *buf; int pinned, busy; } Slot;
 typedef struct {
     Cfg c;
     Layer L[MAXL];
+    W lm_head;
     const uint8_t *dense;   size_t dense_len;
     int efd;                                /* experts.bin */
     /* Per layer, because the apex gradient gives different layers different expert
@@ -378,9 +388,14 @@ static void manifest(M *m, const char *dir) {
         g_use_gpu = 0;
     }
 
-    /* embed doubles as the lm_head (tie_word_embeddings) -- stashed in a spare slot */
+    /* Embedding and final norm -- stashed in a spare slot. */
     m->L[MAXL - 1].q_proj = dense_bind(dd, ndense, blob, "embed_tokens");
     m->L[MAXL - 1].o_proj = dense_bind(dd, ndense, blob, "embedding_norm");
+#ifdef MINICPM5
+    m->lm_head = dense_bind(dd, ndense, blob, "lm_head");
+#else
+    m->lm_head = m->L[MAXL - 1].q_proj;
+#endif
 
     if (c->flash_n_clusters) {
         m->flash_centroids     = dense_bind(dd, ndense, blob, "flash_centroids");
@@ -398,7 +413,12 @@ static void manifest(M *m, const char *dir) {
         B(ffn_norm, "ffn_norm");
         if (c->layer_types[l]) {
             B(q_proj, "q_proj"); B(k_proj, "k_proj"); B(v_proj, "v_proj");
-            B(o_proj, "o_proj"); B(q_norm, "q_norm"); B(k_norm, "k_norm");
+            B(o_proj, "o_proj");
+#ifdef MINICPM5
+            B(attn_gate, "attn_gate");
+#else
+            B(q_norm, "q_norm"); B(k_norm, "k_norm");
+#endif
         } else {
             B(conv_in, "conv_in"); B(conv_w, "conv_w"); B(conv_out, "conv_out");
         }
@@ -406,6 +426,9 @@ static void manifest(M *m, const char *dir) {
             B(mlp_gate, "mlp_gate"); B(mlp_up, "mlp_up"); B(mlp_down, "mlp_down");
         } else {
             B(router, "router"); B(expert_bias, "expert_bias");
+#ifdef MINICPM5
+            B(mlp_gate, "mlp_gate"); B(mlp_up, "mlp_up"); B(mlp_down, "mlp_down");
+#endif
         }
         #undef B
     }
@@ -605,10 +628,14 @@ static int slot_for(M *m, int layer, int eid, int *need_io) {
 /* forward */
 typedef struct {
     float *x, *xn, *q, *k, *v, *o, *tmp, *mlp;
+#ifdef MINICPM5
+    float *attn_gate;
+#endif
     float *gate, *up, *eout, *h2, *bcx, *cy;
     int8_t *mxq; float *msx;         /* batched-activation scratch for matmul */
     int moe_nu, moe_chunk_n, moe_prefetch, moe_slots[MAXEXPERTS];
     /* Per-row CPU prefill scratch: avoids OpenMP fork/join for every row. */
+    int pending_input_rows;
     float *egate, *esx, *ehs;
     int8_t *exq, *ehq;
     int8_t *xq, *hq;
@@ -662,8 +689,13 @@ static void route_row(M *m, int li, const float *xn, int *idx, float *wts, Buf *
     }
     float sum = 0.0f;
     for (int j = 0; j < K; j++) { wts[j] = b->rwt[idx[j]]; sum += wts[j]; }
+#ifdef MINICPM5
+    const float router_eps = 1e-20f;
+#else
+    const float router_eps = 1e-6f;
+#endif
     if (c->norm_topk_prob)
-        for (int j = 0; j < K; j++) wts[j] /= (sum + 1e-6f);
+        for (int j = 0; j < K; j++) wts[j] /= sum + router_eps;
     for (int j = 0; j < K; j++) wts[j] *= c->routed_scaling;
 }
 
@@ -697,18 +729,13 @@ static void expert_apply_batch_cpu(M *m, int fmt, const uint8_t *G, const uint8_
                 w[r] * wdot_f32(fmt, d, b->egate + (size_t)r * gst, MI);
     }
 #else
-    /* quantise each participating activation row once, up front */
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < nrows; r++)
-        q40_quant_act(X + (size_t)rows[r] * D, b->exq + (size_t)r * (D + 64),
-                      b->esx + (size_t)r * (D / Q40_BLK + 8), D);
 
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < MI; o++) {
         const uint8_t *g = G + (size_t)o * grb, *u = U + (size_t)o * grb;
         for (int r = 0; r < nrows; r++) {
-            const int8_t *xq = b->exq + (size_t)r * (D + 64);
-            const float *sx = b->esx + (size_t)r * (D / Q40_BLK + 8);
+            const int8_t *xq = b->exq + (size_t)rows[r] * D;
+            const float *sx = b->esx + (size_t)rows[r] * (D / Q40_BLK);
             b->egate[(size_t)r * gst + o] = silu(wdot(fmt, g, xq, sx, D)) *
                                                  wdot(fmt, u, xq, sx, D);
         }
@@ -756,15 +783,20 @@ static void expert_apply(M *m, int li, const uint8_t *blob, const float *X, floa
         }
         /* any decline above and we simply fall through to the CPU */
     }
+#ifndef COLI_F32ACT
+    moe_prepare_q8(X, &b->pending_input_rows, D, b->exq, b->esx);
+#endif
     if (nrows > 1) {
         expert_apply_batch_cpu(m, fmt, G, U, Dn, grb, drb, X, OUT, rows, nrows, w, b);
         return;
     }
     for (int r = 0; r < nrows; r++) {
-        const float *x = X + (size_t)rows[r] * D;
         float *out = OUT + (size_t)rows[r] * D;
-#ifndef COLI_F32ACT
-        q40_quant_act(x, b->xq, b->sx, D);
+#ifdef COLI_F32ACT
+        const float *x = X + (size_t)rows[r] * D;
+#else
+        const int8_t *xq = b->exq + (size_t)rows[r] * D;
+        const float *sx = b->esx + (size_t)rows[r] * (D / Q40_BLK);
 #endif
         #pragma omp parallel for schedule(static)
         for (int o = 0; o < MI; o++) {
@@ -772,8 +804,8 @@ static void expert_apply(M *m, int li, const uint8_t *blob, const float *X, floa
             float g = wdot_f32(fmt, G + (size_t)o * grb, x, D);
             float u = wdot_f32(fmt, U + (size_t)o * grb, x, D);
 #else
-            float g = wdot(fmt, G + (size_t)o * grb, b->xq, b->sx, D);
-            float u = wdot(fmt, U + (size_t)o * grb, b->xq, b->sx, D);
+            float g = wdot(fmt, G + (size_t)o * grb, xq, sx, D);
+            float u = wdot(fmt, U + (size_t)o * grb, xq, sx, D);
 #endif
             b->gate[o] = silu(g) * u;
         }
@@ -839,6 +871,7 @@ static void moe_start(M *m, int li, const float *X, float *out, int S, Buf *b) {
     int D = c->hidden, K = c->topk;
     for (int s = 0; s < S; s++)
         route_row(m, li, X + (size_t)s * D, b->eidx + s * K, b->ewt + s * K, b);
+    b->pending_input_rows = S;
     b->moe_nu = 0;
     for (int s = 0; s < S; s++) for (int j = 0; j < K; j++) {
         int e = b->eidx[s * K + j], seen = 0;
@@ -1017,6 +1050,9 @@ static void attn_fwd(M *m, int li, const float *Xn, float *OUT, int S,
 
     if (hd > 512 || rep > 64) { fprintf(stderr, "attention head geometry too large\n"); exit(1); }
 
+#ifdef MINICPM5
+    matmul(b->attn_gate, &L->attn_gate, Xn, S, b->mxq, b->msx);
+#endif
     matmul(b->q, &L->q_proj, Xn, S, b->mxq, b->msx);
     matmul(b->k, &L->k_proj, Xn, S, b->mxq, b->msx);
     matmul(b->v, &L->v_proj, Xn, S, b->mxq, b->msx);   /* V is neither normed nor roped */
@@ -1028,11 +1064,13 @@ static void attn_fwd(M *m, int li, const float *Xn, float *OUT, int S,
         float *q = b->q + (size_t)s * nh * hd;
         float *k = b->k + (size_t)s * vec;
         float *v = b->v + (size_t)s * vec;
+#ifndef MINICPM5
         for (int i = 0; i < nh; i++)
             rmsnorm(q + (size_t)i * hd, q + (size_t)i * hd, L->q_norm.f, hd, c->eps);
-        rope(q, nh, hd, pos, m->inv_freq);
         for (int i = 0; i < nkv; i++)
             rmsnorm(k + (size_t)i * hd, k + (size_t)i * hd, L->k_norm.f, hd, c->eps);
+#endif
+        rope(q, nh, hd, pos, m->inv_freq);
         rope(k, nkv, hd, pos, m->inv_freq);
         /* fold the attention scale into q once rather than into every score */
         for (int i = 0; i < nh * hd; i++) q[i] *= scale;
@@ -1103,6 +1141,10 @@ static void attn_fwd(M *m, int li, const float *Xn, float *OUT, int S,
                     kvarn_rot(orow + (size_t)(kh * rep + r) * hd, hd);
         }
     }
+#ifdef MINICPM5
+    for (size_t i = 0; i < (size_t)S * nh * hd; i++)
+        b->o[i] *= 1.0f / (1.0f + expf(-b->attn_gate[i]));
+#endif
     matmul(OUT, &L->o_proj, b->o, S, b->mxq, b->msx);
 }
 
@@ -1114,6 +1156,15 @@ static void attn_fwd(M *m, int li, const float *Xn, float *OUT, int S,
  * Note what is absent: no dense branch alongside the MoE, so unlike gemma4 there is
  * no dense-MLP arithmetic to hide the expert reads behind. What remains is chunk
  * n+1's I/O overlapping chunk n's compute, plus batch-union. */
+static void add_resident_mlp(const Layer *L, const float *X, float *H, int S, int D, Buf *b) {
+    int width = L->mlp_gate.O;
+    matmul(b->gate, &L->mlp_gate, X, S, b->mxq, b->msx);
+    matmul(b->up, &L->mlp_up, X, S, b->mxq, b->msx);
+    for (int i = 0; i < S * width; i++) b->mlp[i] = silu(b->gate[i]) * b->up[i];
+    matmul(b->tmp, &L->mlp_down, b->mlp, S, b->mxq, b->msx);
+    for (int i = 0; i < S * D; i++) H[i] += b->tmp[i];
+}
+
 static void layer_fwd(M *m, int li, float *H, int S, int pos_base, Buf *b) {
     Cfg *c = &m->c;
     Layer *L = &m->L[li];
@@ -1131,14 +1182,13 @@ static void layer_fwd(M *m, int li, float *H, int S, int pos_base, Buf *b) {
         rmsnorm(X + (size_t)s * D, H + (size_t)s * D, L->ffn_norm.f, D, c->eps);
 
     if (li < c->n_dense_layers) {
-        int DI = c->dense_inter;
-        matmul(b->gate, &L->mlp_gate, X, S, b->mxq, b->msx);
-        matmul(b->up, &L->mlp_up, X, S, b->mxq, b->msx);
-        for (int i = 0; i < S * DI; i++) b->mlp[i] = silu(b->gate[i]) * b->up[i];
-        matmul(b->tmp, &L->mlp_down, b->mlp, S, b->mxq, b->msx);
-        for (int i = 0; i < S * D; i++) H[i] += b->tmp[i];
+        add_resident_mlp(L, X, H, S, D, b);
     } else {
         moe_start(m, li, X, b->h2, S, b);
+#ifdef MINICPM5
+        /* Compute the resident shared expert while routed reads are in flight. */
+        add_resident_mlp(L, X, H, S, D, b);
+#endif
         moe_finish(m, li, X, b->h2, S, b);
         for (int s = 0; s < S; s++) {
             float *h = H + (size_t)s * D;
@@ -1329,7 +1379,7 @@ static void forward_chunk(M *m, const int *ids, int S, int pos_base,
                           float *logits, int last_only, Buf *b) {
     Cfg *c = &m->c;
     int D = c->hidden;
-    W *embed = &m->L[MAXL - 1].q_proj;
+    W *embed = &m->lm_head;
     W *fnorm = &m->L[MAXL - 1].o_proj;
 
     float *H = b->x;
@@ -1840,26 +1890,22 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
      * the container depends on it: experts are read one at a time and the cache is
      * a plain LRU. So a runtime --ram re-runs the planner of tools/convert_lfm25.py
      * against figures now known -- the resident dense blob and the KV just
-     * allocated. Slots are budgeted against the largest expert so the plan holds on
-     * every layer (mixed precision makes the edge layers bigger). */
+     * allocated. Each extra slot per layer costs the SUM of the layer-specific
+     * blob sizes: each layer allocates its own format below. */
     if (ram_gb > 0) {
-        int64_t esz_max = 0, esz_sum = 0, nmoe = 0;
-        for (int l = 0; l < c->n_layers; l++)
-            if (m->esz[l]) {
-                nmoe++; esz_sum += m->esz[l];
-                if (m->esz[l] > esz_max) esz_max = m->esz[l];
-            }
-        if (esz_max && nmoe) {
+        int64_t esz_sum = 0;
+        for (int l = 0; l < c->n_layers; l++) esz_sum += m->esz[l];
+        if (esz_sum) {
             int64_t scratch = 192 << 20;
             int64_t avail = (int64_t)(ram_gb * (double)(1LL << 30))
                           - (int64_t)m->dense_len - (int64_t)kvb - (int64_t)cvb
                           - scratch;
-            int64_t per = avail > 0 ? (avail / esz_max) / nmoe : 0;
+            int64_t per = avail > 0 ? avail / esz_sum : 0;
             if (per > c->n_experts) per = c->n_experts;
             if (per < c->topk) {
                 double min_gb = ((double)m->dense_len + (double)kvb + (double)cvb
                                  + (double)scratch
-                                 + (double)c->topk * nmoe * esz_max) / (double)(1LL << 30);
+                                 + (double)c->topk * esz_sum) / (double)(1LL << 30);
                 fprintf(stderr, "--ram %g GB leaves room for %lld experts per layer, "
                         "below topk=%d: this model needs %.2f GB at this context%s\n",
                         ram_gb, (long long)per, c->topk, min_gb,
@@ -1868,8 +1914,6 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
             }
             c->slots_per_layer = (int)per;
         }
-        /* Reported at the true per-layer sizes, not the budgeting maximum -- which
-         * is why the printed cache comes out under the budget. */
         fprintf(stderr, "ram: %g GB budget -> %d slots/layer "
                 "(dense %.0f MiB + kv %.0f MiB + cache %.0f MiB)\n",
                 ram_gb, c->slots_per_layer, m->dense_len / 1048576.0,
@@ -1930,6 +1974,10 @@ static Buf *bufs(M *m, int Smax) {
     b->eout = xmalloc(sizeof(float) * (size_t)Smax * D);   /* ffn-normed input */
     b->h2   = xmalloc(sizeof(float) * (size_t)Smax * D);   /* MoE output */
     b->xn   = xmalloc(sizeof(float) * ((size_t)Smax * D + wide));
+#ifdef MINICPM5
+    b->attn_gate = xmalloc(sizeof(float) * (size_t)Smax * qmax);
+    if (cmax < qmax) cmax = qmax; /* o_proj contracts over heads, not hidden */
+#endif
     b->q    = xmalloc(sizeof(float) * ((size_t)Smax * qmax + 64));
     b->k    = xmalloc(sizeof(float) * ((size_t)Smax * kvmax + 64));
     b->v    = xmalloc(sizeof(float) * ((size_t)Smax * kvmax + 64));
@@ -1974,6 +2022,28 @@ static Buf *bufs(M *m, int Smax) {
 }
 
 /* sampling */
+#ifdef MINICPM5
+static int server_think = 1, server_creative;
+static void minicpm_preset(int think, int creative, float *temp, float *topp,
+                           int *topk, float *penalty, float *presence) {
+    *temp = think && !creative ? 1.0f : 0.7f;
+    *topp = think ? 0.95f : 0.80f;
+    *topk = think ? 0 : 20;
+    *penalty = think && creative ? 1.05f : 1.0f;
+    *presence = think ? 0 : creative ? 0.5f : 1.5f;
+}
+/* Presence counts only the completion, and only once per distinct ID. */
+static void apply_presence(float *logits, const int *ids, int n, int V,
+                           float penalty, unsigned char *seen) {
+    if (!penalty) return;
+    memset(seen, 0, V);
+    for (int i = 0; i < n; i++) {
+        int id = ids[i];
+        if (!seen[id]) logits[id] -= penalty;
+        seen[id] = 1;
+    }
+}
+#endif
 typedef struct { float p; int i; } PI;
 static int pi_desc(const void *a, const void *b) {
     float x = ((const PI *)a)->p, y = ((const PI *)b)->p;
@@ -1999,7 +2069,7 @@ static void repetition_penalty(float *logits, int V, const int *ids, int n,
  * top_p, which is the order HF uses. LFM2.5's own generation defaults are
  * temp 0.2 / top_k 80 (generation_config.json). */
 static int sample(const float *logits, int V, float temp, float topp, int topk,
-                  PI *buf, uint64_t *rng) {
+                  float minp, PI *buf, uint64_t *rng) {
     if (temp <= 0) {
         int am = 0;
         for (int i = 1; i < V; i++) if (logits[i] > logits[am]) am = i;
@@ -2019,11 +2089,18 @@ static int sample(const float *logits, int V, float temp, float topp, int topk,
     int n = V;
     if (topk > 0 && topk < n) n = topk;           /* top-k first ... */
 
+    while (n > 1 && buf[n - 1].p < minp * buf[0].p) n--;
+    double kept = 1;
+#ifdef MINICPM5
+    /* Apply top-p to the distribution renormalized after top-k/min-p. */
+    kept = 0;
+    for (int i = 0; i < n; i++) kept += buf[i].p;
+#endif
     double cum = 0;                               /* ... then nucleus within it */
     int mm = n;
     for (int i = 0; i < n; i++) {
         cum += buf[i].p;
-        if (cum >= topp) { mm = i + 1; break; }
+        if (cum >= topp * kept) { mm = i + 1; break; }
     }
     n = mm;
     double tot = 0;
@@ -2161,14 +2238,14 @@ static int ds_step(M *m, Buf *bt, DBuf *bd, int *ids, int pos, int d,
     for (; n < ndraft; n++) {
         float *lg = vlog + (size_t)n * V;
         repetition_penalty(lg, V, ids, pos + n + 1, penalty, seen);
-        int t = sample(lg, V, temp, topp, topk, pbuf, rng);
+        int t = sample(lg, V, temp, topp, topk, 0, pbuf, rng);
         if (t != bd->draft[n]) { *next_tok = t; break; }
         ids[pos + n + 1] = t;
     }
     if (n == ndraft) {
         float *lg = vlog + (size_t)ndraft * V;
         repetition_penalty(lg, V, ids, pos + ndraft + 1, penalty, seen);
-        *next_tok = sample(lg, V, temp, topp, topk, pbuf, rng);
+        *next_tok = sample(lg, V, temp, topp, topk, 0, pbuf, rng);
     }
 
     /* Undo the speculation: the conv recurrence back to where the accepted prefix
@@ -2199,15 +2276,23 @@ static int ds_step(M *m, Buf *bt, DBuf *bd, int *ids, int pos, int d,
  * the assistant turn. think=1 (the default) forces reasoning by pre-filling the
  * opening tag; --nothink only drops the prefill and hands the choice back to the
  * model -- unlike ling/maple it cannot actually suppress a thought block. */
+static const char *thinking_prefix(int think) {
+#ifdef MINICPM5
+    return think ? "<think>\n" : "<think>\n\n</think>\n\n";
+#else
+    return think ? "<think>" : "";
+#endif
+}
+
 static void chat_prompt(char *out, size_t cap, const char *sys,
                         const char *user, int think) {
     size_t n = 0;
     #define ADD(...) n += snprintf(out + n, n < cap ? cap - n : 0, __VA_ARGS__)
-    ADD("<|startoftext|>");
+    ADD(MODEL_BOS);
     if (sys && *sys) ADD("<|im_start|>system\n%s<|im_end|>\n", sys);
     ADD("<|im_start|>user\n%s<|im_end|>\n", user ? user : "");
     ADD("<|im_start|>assistant\n");
-    if (think) ADD("<think>");
+    ADD("%s", thinking_prefix(think));
     #undef ADD
 }
 
@@ -2523,7 +2608,7 @@ static int lfm_build_chat_prompt(jval *messages, LfmString *prompt, jval *tools)
     if (!messages || messages->t != J_ARR) return 0;
     #define PUT(s) do { const char *_s = (s); \
                         if (!lfm_string_append(prompt, _s, strlen(_s))) return 0; } while (0)
-    PUT("<|startoftext|>");
+    PUT(MODEL_BOS);
     jval *first_role = messages->len > 0 ? lfm_json_field(messages->kids[0], "role", J_STR) : NULL;
     int first_is_system = first_role && !strcmp(first_role->str, "system") && oai_msg_has_text(messages->kids[0]);
     if (!lfm_append_system(prompt, first_is_system ? messages->kids[0] : NULL, tools)) return 0;
@@ -2539,6 +2624,15 @@ static int lfm_build_chat_prompt(jval *messages, LfmString *prompt, jval *tools)
         PUT("<|im_start|>");
         PUT(role->str);
         PUT("\n");
+#ifdef MINICPM5
+        if (!strcmp(role->str, "assistant")) {
+            jval *reason = lfm_json_field(message, "reasoning_content", J_STR);
+            jval *text = lfm_json_field(message, "content", J_STR);
+            if (reason && reason->str[0]) { PUT("<think>\n"); PUT(reason->str); PUT("\n</think>\n\n"); }
+            else if (!text || (!strstr(text->str, "<think>") && !strstr(text->str, "</think>")))
+                PUT("<think>\n\n</think>\n\n");
+        }
+#endif
         if (!lfm_append_content(prompt, message)) return 0;
         if (has_calls && !lfm_append_tool_calls_block(prompt, tool_calls)) return 0;
         PUT("<|im_end|>\n");
@@ -2616,6 +2710,29 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
 
     int stream = 0, max_tokens = 2048, topk = 80, seed = 0;
     float temperature = 0.2f, topp = 1.0f, penalty = 1.05f;   /* LFM2.5 generation defaults */
+    float minp = 0;
+#ifdef MINICPM5
+    int think = server_think, creative = server_creative;
+    float presence;
+    jval *mode = json_get(root,"enable_thinking"), *style = json_get(root,"creative");
+    if ((mode && mode->t != J_BOOL) || (style && style->t != J_BOOL))
+        return samosa_http_json_error(fd,400,"invalid_mode","enable_thinking and creative must be boolean.");
+    if (mode) think = mode->boolean;
+    if (style) creative = style->boolean;
+    minicpm_preset(think, creative, &temperature, &topp, &topk, &penalty, &presence);
+    for (int i = 0; i < messages->len; i++) {
+        jval *msg = messages->kids[i], *role = lfm_json_field(msg, "role", J_STR);
+        if (tools_present || lfm_json_field(msg, "tool_calls", J_ARR) || (role && !strcmp(role->str, "tool")))
+            return samosa_http_json_error(fd,400,"unsupported_tools","MiniCPM5 tool calls are not supported.");
+    }
+    jval *pp = json_get(root,"presence_penalty"), *mp = json_get(root,"min_p");
+    if (pp && (pp->t != J_NUM || pp->num < -2 || pp->num > 2))
+        return samosa_http_json_error(fd,400,"invalid_presence_penalty","presence_penalty must be in -2..2.");
+    if (mp && (mp->t != J_NUM || mp->num < 0 || mp->num > 1))
+        return samosa_http_json_error(fd,400,"invalid_min_p","min_p must be in 0..1.");
+    if (pp) presence = pp->num;
+    if (mp) minp = mp->num;
+#endif
     jval *v = json_get(root,"stream"); if (v && v->t == J_BOOL) stream = v->boolean;
     v = json_get(root,"max_tokens"); if (!v) v = json_get(root,"max_completion_tokens");
     if (v) {
@@ -2641,8 +2758,13 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
     }
     v = json_get(root,"top_k");
     if (v) {
-        if (v->t != J_NUM || v->num < 1 || v->num > 256 || floor(v->num) != v->num)
-            return samosa_http_json_error(fd,400,"invalid_top_k","top_k must be an integer in 1..256.");
+#ifdef MINICPM5
+        const int min_k = 0;
+#else
+        const int min_k = 1;
+#endif
+        if (v->t != J_NUM || v->num < min_k || v->num > 256 || floor(v->num) != v->num)
+            return samosa_http_json_error(fd,400,"invalid_top_k","top_k is outside the supported integer range.");
         topk = (int)v->num;
     }
     v = json_get(root,"repetition_penalty");
@@ -2660,7 +2782,11 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
 
     M *m = ctx->model; Cfg *c = &m->c;
     LfmString prompt = {0};
-    if (!lfm_build_chat_prompt(messages, &prompt, tools)) {
+    if (!lfm_build_chat_prompt(messages, &prompt, tools)
+#ifdef MINICPM5
+        || !lfm_string_append(&prompt, thinking_prefix(think), strlen(thinking_prefix(think)))
+#endif
+    ) {
         free(prompt.data);
         return samosa_http_json_error(fd,400,"invalid_prompt","Unable to construct the chat prompt.");
     }
@@ -2688,7 +2814,7 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
      * minutes on a long prompt, and a client that has seen no bytes at all since it sent
      * the request times out waiting. Everything that could still fail with a 4xx has been
      * checked by this point. */
-    char id[64]; snprintf(id,sizeof id,"lfm25-%llu",(unsigned long long)time(NULL));
+    char id[64]; snprintf(id,sizeof id,MODEL_ID "-%llu",(unsigned long long)time(NULL));
     SamosaKeepalive keepalive = {0};
     if (stream) {
         if (!samosa_http_stream_headers(fd)) { free(ids); free(logits); free(pbuf); free(seen); return 1; }
@@ -2704,6 +2830,7 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
     while (common < ctx->cached_len && common < np && ctx->cached_ids[common] == ids[common]) common++;
     /* Timed over the tokens actually pushed through the model, so a prompt served mostly
      * from the cached prefix does not report an inflated prefill rate. */
+    MoeCounts cache_start = {m->hit, m->miss};
     int prefilled = np; double t_prefill = samosa_now();
     if (common > 0 && common == ctx->cached_len && common == m->conv_pos && common < np) {
         prefilled = np - common;
@@ -2711,6 +2838,7 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
     }
     else
         forward(m, ids, np, 0, logits, 1, ctx->buffers);
+    MoeCounts cache_split = {m->hit, m->miss};
     t_prefill = samosa_now() - t_prefill;
     samosa_keepalive_stop(&keepalive);
     double t_decode = samosa_now();
@@ -2718,11 +2846,17 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
     size_t sent = 0; int saw_tool_tag = 0;   /* tools_present streaming, see below */
     LfmString answer = {0}, reasoning = {0};
     LfmThink split = { .state = LFM_THINK_BEFORE };
+#ifdef MINICPM5
+    split.state = think ? LFM_THINK_INSIDE : LFM_THINK_AFTER;
+#endif
     uint64_t rng = seed ? (uint64_t)seed : 0x853c49e6748fea9bULL;
     int generated = 0; const char *reason = "length";
     while (generated < max_tokens && !atomic_load(&ctx->cancel)) {
         repetition_penalty(logits, c->vocab, ids, np + generated, penalty, seen);
-        int token = sample(logits, c->vocab, temperature, topp, topk, pbuf, &rng);
+#ifdef MINICPM5
+        apply_presence(logits, ids + np, generated, c->vocab, presence, seen);
+#endif
+        int token = sample(logits, c->vocab, temperature, topp, topk, minp, pbuf, &rng);
         if (token == ctx->eos || token == ctx->eot) { reason = "stop"; break; }
         char piece[4096]; int n = lfmtok_decode(tok, &token, 1, piece, sizeof piece - 1);
         if (n <= 0) { reason = "stop"; break; }
@@ -2813,6 +2947,7 @@ static int lfm_serve_chat(LfmServerContext *ctx, int fd, jval *root) {
         ok=ok&&n>0&&lfm_string_append(&body,suffix,(size_t)n)&&samosa_http_headers(fd,200,"application/json",body.len,NULL)&&samosa_send_all(fd,body.data,body.len);
         free(body.data); (void)ok;
     }
+    moe_log_cache(stderr, cache_start, cache_split, (MoeCounts){m->hit, m->miss});
     samosa_log_generation(prefilled, t_prefill, generated, t_decode);
     oai_tool_calls_free(&calls); free(leading.data);
     int final_len = np + generated;
@@ -2859,7 +2994,7 @@ static int lfm_serve_handler(SamosaHttpServer *server, int fd, const SamosaHttpR
 static int run_lfm_server(M *m, Buf *buffers, LfmTok *tokenizer, const char *model_id, int port) {
     LfmServerContext ctx={.model=m,.buffers=buffers,.tokenizer=tokenizer,.model_id=model_id};
     ctx.eos = lfmtok_id(tokenizer, "<|im_end|>");
-    ctx.eot = lfmtok_id(tokenizer, "<|endoftext|>");
+    ctx.eot = lfmtok_id(tokenizer, MODEL_EOS);
     pthread_mutex_init(&ctx.generation_mu,NULL); atomic_init(&ctx.cancel,0);
     SamosaHttpServer server;
     if (!samosa_http_server_init(&server,port,lfm_serve_handler,&ctx)) { fprintf(stderr,"server: cannot bind port %d: %s\n",port,strerror(errno)); pthread_mutex_destroy(&ctx.generation_mu); return 1; }
@@ -2932,8 +3067,13 @@ static void usage(const char *prog, FILE *out) {
     fprintf(out,
         "usage: %s <dir> [flags...] [prompt]\n"
         "         [--chat] [--system S] [--nothink] [--raw] [--max_tokens N]\n"
+#ifdef MINICPM5
+        "         [--creative] [--temp F] [--topp F] [--topk N] [--minp F]\n"
+        "         [--presence-penalty F] [--penalty F]  override mode defaults\n"
+#else
         "         [--temp F] [--topp F] [--topk N]   (default 0.2 / 1.0 / 80)\n"
         "         [--penalty F]           repetition penalty (default 1.05, 1 = off)\n"
+#endif
         "         [--ctx N]               override context length\n"
         "         [--ram F]               RAM budget in GB for expert cache planning\n"
         "         [--pin N] [--io N] [--threads N] [--batch N] [--nobatch]\n"
@@ -2942,6 +3082,7 @@ static void usage(const char *prog, FILE *out) {
         "                                 kvarn_k4v4_g128 | kvarn_k4v2_g64 | kvarn_k4v4_g64\n"
         "                                 (default kvarn_k4v2_g128)\n"
         "         [--metal]               enable Metal GPU offloading (off by default)\n"
+#ifndef MINICPM5
         "         [--dspark]              DSpark speculative decoding\n"
         "         [--ndraft N]            draft tokens proposed per step\n"
         "         [--drefine N]           extra denoising passes over the draft block\n"
@@ -2951,6 +3092,7 @@ static void usage(const char *prog, FILE *out) {
         "         [--flash]               approximate lm_head with clustered centroids\n"
         "         [--probes N]            FlashHead clusters probed per token\n"
         "         [--flash-check]         compare FlashHead with exact head\n"
+#endif
         "         [--check]               diff forward pass against reference oracle\n"
         "         [--check-gpu]           diff Metal kernels against CPU\n"
         "         [--help]\n",
@@ -2978,6 +3120,12 @@ int main(int argc, char **argv) {
     int want_metal = 0, chk_gpu = 0, use_dspark = 0, ndraft = 0;
     float temp = 0.2f, topp = 1.0f, penalty = 1.05f;   /* LFM2.5 generation defaults */
     int topk = 80;
+    float minp = 0;
+#ifdef MINICPM5
+    int creative = 0;
+    float presence = NAN;
+    temp = topp = penalty = NAN; topk = -1;
+#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--serve")) serve_mode = 1;
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) serve_port = atoi(argv[++i]);
@@ -3002,6 +3150,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--max_tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = atof(argv[++i]);
         else if (!strcmp(argv[i], "--topp") && i + 1 < argc) topp = atof(argv[++i]);
+#ifdef MINICPM5
+        else if (!strcmp(argv[i], "--creative")) creative = 1;
+        else if (!strcmp(argv[i], "--presence-penalty") && i+1 < argc) presence = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--minp") && i+1 < argc) minp = atof(argv[++i]);
+#endif
         else if (!strcmp(argv[i], "--topk") && i + 1 < argc) topk = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--penalty") && i + 1 < argc) penalty = atof(argv[++i]);
         else if (!strcmp(argv[i], "--pin") && i + 1 < argc) npin = atoi(argv[++i]);
@@ -3033,6 +3186,19 @@ int main(int argc, char **argv) {
         else if (!dir) dir = argv[i];
         else if (!prompt) prompt = argv[i];
     }
+#ifdef MINICPM5
+    server_think = think; server_creative = creative;
+    float dt, dp, dr, dpr; int dk;
+    minicpm_preset(think, creative, &dt, &dp, &dk, &dr, &dpr);
+    if (isnan(temp)) temp = dt;
+    if (isnan(topp)) topp = dp;
+    if (isnan(penalty)) penalty = dr;
+    if (isnan(presence)) presence = dpr;
+    if (topk == -1) topk = dk;
+    if (minp < 0 || minp > 1 || presence < -2 || presence > 2 || temp < 0 ||
+        topp <= 0 || topp > 1 || topk < 0) { fprintf(stderr,"invalid sampling parameter\n"); return 1; }
+    if (use_dspark || want_flash) { fprintf(stderr,"MiniCPM5 does not support DSpark or FlashHead\n"); return 1; }
+#endif
     if (!dir) { fprintf(stderr, "missing <dir>\n\n"); usage(argv[0], stderr); return 1; }
     /* --check diffs the forward pass against a stored oracle to ~1e-4, which is
      * tighter than any KV quantiser reproduces, so it defaults to f32 KV whatever
@@ -3128,7 +3294,7 @@ int main(int argc, char **argv) {
 
     int nattn = 0;
     for (int l = 0; l < c->n_layers; l++) nattn += c->layer_types[l];
-    fprintf(stderr, "lfm25: %d layers (%d attn, %d conv), %d experts, top-%d, "
+    fprintf(stderr, MODEL_ID ": %d layers (%d attn, %d conv), %d experts, top-%d, "
             "%d slots/layer, dense %.1f MiB, ready in %.2fs\n",
             c->n_layers, nattn, c->n_layers - nattn, c->n_experts, c->topk,
             c->slots_per_layer, m.dense_len / 1048576.0, now() - t0);
@@ -3152,7 +3318,7 @@ int main(int argc, char **argv) {
         char tp[4096]; snprintf(tp, sizeof tp, "%s/tok.bin", dir);
         LfmTok *server_tokenizer = lfmtok_load(tp);
         if (!server_tokenizer) { fprintf(stderr, "--serve needs %s\n", tp); return 1; }
-        return run_lfm_server(&m, b, server_tokenizer, "lfm2.5-8b-a1b", serve_port);
+        return run_lfm_server(&m, b, server_tokenizer, MODEL_ID, serve_port);
     }
 
     if (check) {
@@ -3261,7 +3427,7 @@ int main(int argc, char **argv) {
         snprintf(tp, sizeof tp, "%s/tok.bin", dir);
         LfmTok *T = lfmtok_load(tp);
         int eos = T ? lfmtok_id(T, "<|im_end|>") : -1;
-        int eot = T ? lfmtok_id(T, "<|endoftext|>") : -1;
+        int eot = T ? lfmtok_id(T, MODEL_EOS) : -1;
 
         int *ids = xmalloc(sizeof(int) * c->ctx);
         int np = 0;
@@ -3298,6 +3464,7 @@ int main(int argc, char **argv) {
         double tpre = 0;
 
         for (;;) {
+            MoeCounts cache_start = {m.hit, m.miss};
             if (interactive) {
                 char line[4096];
                 const char *user_text;
@@ -3314,19 +3481,19 @@ int main(int argc, char **argv) {
                     user_text = line;
                 }
 
-                size_t need = hist_len + len + 256;
+                size_t need = hist_len + len + (sys ? strlen(sys) : 0) + 256;
                 char *chat = xmalloc(need);
                 size_t pos = 0;
                 if (hist_len) { memcpy(chat, history, hist_len); pos = hist_len; }
                 if (!pos) {
-                    pos += snprintf(chat + pos, need - pos, "<|startoftext|>");
+                    pos += snprintf(chat + pos, need - pos, MODEL_BOS);
                     if (sys && *sys)
                         pos += snprintf(chat + pos, need - pos,
                                         "<|im_start|>system\n%s<|im_end|>\n", sys);
                 }
                 pos += snprintf(chat + pos, need - pos, "<|im_start|>user\n%s<|im_end|>\n", user_text);
                 pos += snprintf(chat + pos, need - pos, "<|im_start|>assistant\n");
-                if (think) pos += snprintf(chat + pos, need - pos, "<think>");
+                pos += snprintf(chat + pos, need - pos, "%s", thinking_prefix(think));
 
                 np = lfmtok_encode(T, chat, ids, c->ctx - max_tokens);
                 if (getenv("LFMDBG")) fprintf(stderr, "prompt: %s\n[%d tokens]\n", chat, np);
@@ -3354,6 +3521,7 @@ int main(int argc, char **argv) {
                 tpre = now() - t0p;
             }
 
+            MoeCounts cache_split = {m.hit, m.miss};
             char piece[512];
             int n = 0, stop = 0;
             double t = now();
@@ -3368,7 +3536,7 @@ int main(int argc, char **argv) {
              * back the target's own next token along with the accepted prefix, so
              * there is nothing left to sample at the top of the next iteration. */
             repetition_penalty(logits, c->vocab, ids, np, penalty, seen);
-            int tok = sample(logits, c->vocab, temp, topp, topk, pbuf, &rng);
+            int tok = sample(logits, c->vocab, temp, topp, topk, minp, pbuf, &rng);
 
             while (n < max_tokens && !stop) {
                 if (tok == eos || tok == eot) break;
@@ -3397,7 +3565,10 @@ int main(int argc, char **argv) {
                 }
                 forward(&m, &ids[np + n - 1], 1, np + n - 1, logits, 1, b);
                 repetition_penalty(logits, c->vocab, ids, np + n, penalty, seen);
-                tok = sample(logits, c->vocab, temp, topp, topk, pbuf, &rng);
+#ifdef MINICPM5
+                apply_presence(logits, ids + np, n, c->vocab, presence, seen);
+#endif
+                tok = sample(logits, c->vocab, temp, topp, topk, minp, pbuf, &rng);
             }
             #undef EMIT
             double el = now() - t;
@@ -3438,11 +3609,8 @@ int main(int argc, char **argv) {
                     cached_len = final_len;
                 }
             } else {
-                long long tot = m.hit + m.miss;
                 printf("\n\nprefill %d tok in %.2fs (%.1f tok/s)\n", np, tpre, np / tpre);
                 printf("decode  %d tok in %.2fs (%.2f tok/s)\n", n, el, n / el);
-                printf("expert cache: %.1f%% hit (%lld reads total, %d pinned/layer)\n",
-                       100.0 * m.hit / (tot ? tot : 1), tot, m.npin);
                 if (m.ds_steps)
                     printf("dspark      : %.2f tok/step over %lld steps "
                            "(%lld/%lld drafts accepted, %.1f%%)\n",
@@ -3463,6 +3631,7 @@ int main(int argc, char **argv) {
                 pin_save(&m);
             }
 
+            moe_log_cache(interactive ? stderr : stdout, cache_start, cache_split, (MoeCounts){m.hit, m.miss});
             if (!interactive) break;
         }
         free(cached_ids);

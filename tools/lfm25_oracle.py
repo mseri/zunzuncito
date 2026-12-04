@@ -104,6 +104,7 @@ def forward(C, ids):
     eps, theta = c["eps"], c["rope_theta"]
     S = len(ids)
 
+    minicpm = 'lm_head' in C.dense
     emb = C.w("embed_tokens")
     x = emb[list(ids)].copy()                       # [S, D] -- no embed scaling
 
@@ -126,8 +127,9 @@ def forward(C, ids):
             q = (h @ C.w(p + "q_proj").T).reshape(S, H, hd)
             k = (h @ C.w(p + "k_proj").T).reshape(S, nkv, hd)
             v = (h @ C.w(p + "v_proj").T).reshape(S, nkv, hd)
-            q = rmsnorm(q, C.w(p + "q_norm")[0], eps)
-            k = rmsnorm(k, C.w(p + "k_norm")[0], eps)
+            if not minicpm:
+                q = rmsnorm(q, C.w(p + "q_norm")[0], eps)
+                k = rmsnorm(k, C.w(p + "k_norm")[0], eps)
             q, k = rope(q), rope(k)
             k = np.repeat(k, H // nkv, axis=1)      # GQA: share kv heads
             v = np.repeat(v, H // nkv, axis=1)
@@ -137,6 +139,8 @@ def forward(C, ids):
             att = np.exp(att)
             att /= att.sum(-1, keepdims=True)
             o = np.einsum("hqk,khd->qhd", att, v).reshape(S, H * hd)
+            if minicpm:
+                o /= 1 + np.exp(-(h @ C.w(p + 'attn_gate').T))
             y = o @ C.w(p + "o_proj").T
         else:
             # short causal depthwise conv: y = C * conv(B * x)
@@ -152,10 +156,12 @@ def forward(C, ids):
 
         # feed forward
         h = rmsnorm(x, C.w(p + "ffn_norm")[0], eps)
-        if li < ND:
+        if li < ND or minicpm:
             y = (silu(h @ C.w(p + "mlp_gate").T) * (h @ C.w(p + "mlp_up").T)) \
                 @ C.w(p + "mlp_down").T
         else:
+            y = np.zeros_like(x)
+        if li >= ND:
             logits = h @ C.w(p + "router").T        # [S, NE]
             probs = 1.0 / (1.0 + np.exp(-logits))   # sigmoid, not softmax
             bias = C.w(p + "expert_bias")[0]
@@ -163,9 +169,8 @@ def forward(C, ids):
             idx = np.argsort(-sel, axis=-1, kind="stable")[:, :K]
             wt = np.take_along_axis(probs, idx, -1)  # the unbiased sigmoid
             if c["norm_topk_prob"]:
-                wt = wt / (wt.sum(-1, keepdims=True) + 1e-6)
+                wt = wt / (wt.sum(-1, keepdims=True) + (1e-20 if minicpm else 1e-6))
             wt = wt * c["routed_scaling"]
-            y = np.zeros_like(x)
             cache = {}
             for s in range(S):
                 for j in range(K):
@@ -178,7 +183,7 @@ def forward(C, ids):
         x = x + y
 
     x = rmsnorm(x, C.w("embedding_norm")[0], eps)
-    return x @ emb.T                                # tied lm_head, no softcap
+    return x @ (C.w('lm_head') if minicpm else emb).T
 
 
 def main():

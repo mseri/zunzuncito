@@ -14,6 +14,7 @@ Ready-made containers and converted weights are published at [huggingface.co/mse
 | `lfm25` | `lfm2.5-8b-a1b` | LFM2.5-8B-A1B; 18 short-convolution layers plus 6 attention layers, 32 experts per layer; DSpark drafting |
 | `maple` | `maple-preview` | Maple-preview 20B-A1B; native ternary `tq2` weights, 256 experts per layer, sliding and full attention |
 | `ling` | `ling-3.0-tiny` | Ling-3.0-tiny 7.9B-A1.3B; 3:1 KDA/MLA mix, 128 routed experts plus one shared expert per layer, absorbed MLA cache |
+| `minicpm5` | `minicpm5-15b-a2.5b` | [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B); 28 gated GQA layers, one dense MLP followed by 27 MoE layers with 16 of 160 routed experts plus one shared expert |
 
 Since this is meant for tight memory setups, we follow a few technical tricks:
 
@@ -87,17 +88,42 @@ python3 tools/convert_lfm_tokenizer.py /path/to/maple-preview-mlx/tokenizer.json
 python3 tools/convert_ling.py /path/to/Ling-3.0-tiny ./ling-ct --ram 8 --ctx 8192
 ```
 
+### MiniCPM5
+
+Use the original sharded BF16 checkpoint. Conversion writes Q8 attention and shared/dense MLP weights, Q4 embeddings and output head, and separately streamable Q4 experts.
+
+```sh
+make minicpm5
+uv run --with numpy python tools/convert_minicpm5.py /path/to/MiniCPM5-15B-A2.5B ./minicpm5-ct --ram 4 --ctx 4096
+uv run python tools/convert_lfm_tokenizer.py /path/to/MiniCPM5-15B-A2.5B/tokenizer.json ./minicpm5-ct/tok.bin
+./minicpm5 ./minicpm5-ct --creative --nothink "Write a short ghost story."
+```
+
+MiniCPM5 selects the following defaults. `--nothink` also closes the prompt’s thinking block; it does not merely change the sampler. Explicit CLI sampling flags override the preset.
+
+| Task | Mode | Temperature | Top-p | Top-k | Min-p | Presence penalty | Repetition penalty |
+|---|---|---:|---:|---:|---:|---:|---:|
+| General (default) | Thinking | 1.0 | 0.95 | off | 0 | 0 | 1.0 |
+| General | `--nothink` | 0.7 | 0.80 | 20 | 0 | 1.5 | 1.0 |
+| `--creative` | Thinking | 0.7 | 0.95 | off | 0 | 0 | 1.05 |
+| `--creative` | `--nothink` | 0.7 | 0.80 | 20 | 0 | 0.5 | 1.0 |
+
+For repetitive output in general thinking mode, try `--penalty 1.05`. Use `--presence-penalty F` and `--minp F` to override those filters. On `/v1/chat/completions`, set `enable_thinking` and `creative` (booleans) to select a preset per request, then override with `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, or `repetition_penalty`. MiniCPM5 supports text chat and streaming, not tool calls, FlashHead or drafting.
+
+Run the small checkpoint and sampling regressions with `make check-minicpm5 PYTHON='uv run --with numpy --with safetensors python'`.
+
 Note that ram and ctx precompute how to distribute objects in memory but can be modified at runtime (see below for the appropriate flags).
 
 ## Usage & CLI Flags
 
-All four executables follow a common command line interface:
+All five executables follow a common command line interface:
 
 ```sh
 ./gemma4 <model_dir> [flags...] [prompt]
 ./lfm25  <model_dir> [flags...] [prompt]
 ./maple  <model_dir> [flags...] [prompt]
 ./ling   <model_dir> [flags...] [prompt]
+./minicpm5 <model_dir> [flags...] [prompt]
 ```
 
 ### Common Modes
@@ -147,6 +173,8 @@ Use `--help` on the program you are running. We collect all the flags below.
 | `--nobatch` | Prefill tokens one at a time. |
 | `--metal` | Use Apple Metal offload. It starts disabled. |
 
+**Tuning the expert cache:** The CLI and server log hits and misses separately for prefill and decode, per turn. A miss means the target engine had to fill one expert slot from `experts.bin`; multiple prompt tokens can share that fill. Compare repeated requests in the same server process to distinguish first-use reads from evictions. If warm decode still misses frequently, raise `--ram` while leaving headroom for the OS. Existing containers do not need reconversion: passing `--ram` recalculates the slot count using each layer’s actual expert size.
+
 ### FlashHead and drafting
 
 | Flag | Available in | Description |
@@ -186,11 +214,11 @@ Start the OpenAI server with `--serve`. It loads the model and offers the follow
 | `POST /v1/cancel` | Stops a generation in progress. |
 | `POST /v1/shutdown` | Stops the server cleanly. |
 
-`/v1/models` reports `gemma-4-26b-a4b`, `lfm2.5-8b-a1b`, `maple-preview`, or `ling-3.0-tiny`, according to the executable.
+`/v1/models` reports `gemma-4-26b-a4b`, `lfm2.5-8b-a1b`, `maple-preview`, `ling-3.0-tiny`, or `minicpm5-15b-a2.5b`, according to the executable.
 
 
 
-All four servers accept OpenAI-style `tools`, `tool_calls`, and `role: "tool"` results.
+The Gemma, LFM, Maple and Ling servers accept OpenAI-style `tools`, `tool_calls`, and `role: "tool"` results.
 When tools are supplied, the server waits for a complete tool call instead of streaming raw model tokens. A real call yields `"finish_reason": "tool_calls"`.
 
 ### Example Request

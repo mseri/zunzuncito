@@ -54,7 +54,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#include "q40.h"
+#include "moe_runtime.h"
 #include "lfmtok.h"
 #include "kvarn.h"
 #include "gpu.h"
@@ -658,6 +658,7 @@ typedef struct {
     /* FFN */
     float *gate, *up, *mlp;
     int moe_nu, moe_chunk_n, moe_prefetch, moe_slots[MAXEXPERTS];
+    int pending_input_rows;
     float *egate, *esx, *ehs;
     int8_t *exq, *ehq;
     int8_t *xq, *hq;
@@ -817,18 +818,13 @@ static void expert_apply_batch_cpu(M *m, int fmt, const uint8_t *G, const uint8_
                 w[r] * wdot_f32(fmt, d, b->egate + (size_t)r * gst, MI);
     }
 #else
-    /* quantise each participating activation row once, up front */
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < nrows; r++)
-        q40_quant_act(X + (size_t)rows[r] * D, b->exq + (size_t)r * (D + 64),
-                      b->esx + (size_t)r * (D / Q40_BLK + 8), D);
 
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < MI; o++) {
         const uint8_t *g = G + (size_t)o * grb, *u = U + (size_t)o * grb;
         for (int r = 0; r < nrows; r++) {
-            const int8_t *xq = b->exq + (size_t)r * (D + 64);
-            const float *sx = b->esx + (size_t)r * (D / Q40_BLK + 8);
+            const int8_t *xq = b->exq + (size_t)rows[r] * D;
+            const float *sx = b->esx + (size_t)rows[r] * (D / Q40_BLK);
             b->egate[(size_t)r * gst + o] = silu(wdot(fmt, g, xq, sx, D)) *
                                                  wdot(fmt, u, xq, sx, D);
         }
@@ -876,15 +872,20 @@ static void expert_apply(M *m, int li, const uint8_t *blob, const float *X, floa
         }
         /* any decline above and we simply fall through to the CPU */
     }
+#ifndef COLI_F32ACT
+    moe_prepare_q8(X, &b->pending_input_rows, D, b->exq, b->esx);
+#endif
     if (nrows > 1) {
         expert_apply_batch_cpu(m, fmt, G, U, Dn, grb, drb, X, OUT, rows, nrows, w, b);
         return;
     }
     for (int r = 0; r < nrows; r++) {
-        const float *x = X + (size_t)rows[r] * D;
         float *out = OUT + (size_t)rows[r] * D;
-#ifndef COLI_F32ACT
-        q40_quant_act(x, b->xq, b->sx, D);
+#ifdef COLI_F32ACT
+        const float *x = X + (size_t)rows[r] * D;
+#else
+        const int8_t *xq = b->exq + (size_t)rows[r] * D;
+        const float *sx = b->esx + (size_t)rows[r] * (D / Q40_BLK);
 #endif
         #pragma omp parallel for schedule(static)
         for (int o = 0; o < MI; o++) {
@@ -892,8 +893,8 @@ static void expert_apply(M *m, int li, const uint8_t *blob, const float *X, floa
             float g = wdot_f32(fmt, G + (size_t)o * grb, x, D);
             float u = wdot_f32(fmt, U + (size_t)o * grb, x, D);
 #else
-            float g = wdot(fmt, G + (size_t)o * grb, b->xq, b->sx, D);
-            float u = wdot(fmt, U + (size_t)o * grb, b->xq, b->sx, D);
+            float g = wdot(fmt, G + (size_t)o * grb, xq, sx, D);
+            float u = wdot(fmt, U + (size_t)o * grb, xq, sx, D);
 #endif
             b->gate[o] = silu(g) * u;
         }
@@ -969,6 +970,7 @@ static void moe_start(M *m, int li, const float *X, float *out, int S, int pos_b
         for (int s = 0; s < S && pos_base + s < m->chk_stride; s++)
             memcpy(m->chk_route + ((size_t)li * m->chk_stride + pos_base + s) * K,
                    b->eidx + s * K, sizeof(int) * (size_t)K);
+    b->pending_input_rows = S;
     b->moe_nu = 0;
     for (int s = 0; s < S; s++) for (int j = 0; j < K; j++) {
         int e = b->eidx[s * K + j], seen = 0;
@@ -1825,23 +1827,19 @@ static void init(M *m, const char *dir, int n_io, int ctx_override, double ram_g
      * against figures now known -- the resident dense blob and the cache just
      * allocated. */
     if (ram_gb > 0) {
-        int64_t esz_max = 0, esz_sum = 0, nmoe = 0;
-        for (int l = 0; l < c->n_layers; l++)
-            if (m->esz[l]) {
-                nmoe++; esz_sum += m->esz[l];
-                if (m->esz[l] > esz_max) esz_max = m->esz[l];
-            }
-        if (esz_max && nmoe) {
+        int64_t esz_sum = 0;
+        for (int l = 0; l < c->n_layers; l++) esz_sum += m->esz[l];
+        if (esz_sum) {
             int64_t scratch = 192 << 20;
             int64_t avail = (int64_t)(ram_gb * (double)(1LL << 30))
                           - (int64_t)m->dense_len - (int64_t)kvb - (int64_t)rcb
                           - scratch;
-            int64_t per = avail > 0 ? (avail / esz_max) / nmoe : 0;
+            int64_t per = avail > 0 ? avail / esz_sum : 0;
             if (per > c->n_experts) per = c->n_experts;
             if (per < c->topk) {
                 double min_gb = ((double)m->dense_len + (double)kvb + (double)rcb
                                  + (double)scratch
-                                 + (double)c->topk * nmoe * esz_max) / (double)(1LL << 30);
+                                 + (double)c->topk * esz_sum) / (double)(1LL << 30);
                 fprintf(stderr, "--ram %g GB leaves room for %lld experts per layer, "
                         "below topk=%d: this model needs %.2f GB at this context%s\n",
                         ram_gb, (long long)per, c->topk, min_gb,
@@ -2605,6 +2603,7 @@ static int ling_serve_chat(LingServerContext *ctx, int fd, jval *root) {
     while (common < ctx->cached_len && common < np && ctx->cached_ids[common] == ids[common]) common++;
     /* Timed over the tokens actually pushed through the model, so a prompt served mostly
      * from the cached prefix does not report an inflated prefill rate. */
+    MoeCounts cache_start = {m->hit, m->miss};
     int prefilled = np; double t_prefill = samosa_now();
     if (common > 0 && common == ctx->cached_len && common == m->rec_pos && common < np) {
         prefilled = np - common;
@@ -2612,6 +2611,7 @@ static int ling_serve_chat(LingServerContext *ctx, int fd, jval *root) {
     }
     else
         forward(m, ids, np, 0, logits, 1, ctx->buffers);
+    MoeCounts cache_split = {m->hit, m->miss};
     t_prefill = samosa_now() - t_prefill;
     samosa_keepalive_stop(&keepalive);
     double t_decode = samosa_now();
@@ -2715,6 +2715,7 @@ static int ling_serve_chat(LingServerContext *ctx, int fd, jval *root) {
         ok=ok&&n>0&&ling_string_append(&body,suffix,(size_t)n)&&samosa_http_headers(fd,200,"application/json",body.len,NULL)&&samosa_send_all(fd,body.data,body.len);
         free(body.data); (void)ok;
     }
+    moe_log_cache(stderr, cache_start, cache_split, (MoeCounts){m->hit, m->miss});
     samosa_log_generation(prefilled, t_prefill, generated, t_decode);
     oai_tool_calls_free(&calls); free(leading.data);
     int final_len = np + generated;
@@ -3236,6 +3237,7 @@ int main(int argc, char **argv) {
         double tpre = 0;
 
         for (;;) {
+            MoeCounts cache_start = {m.hit, m.miss};
             if (interactive) {
                 char line[4096];
                 const char *user_text;
@@ -3288,6 +3290,7 @@ int main(int argc, char **argv) {
                 tpre = now() - t0p;
             }
 
+            MoeCounts cache_split = {m.hit, m.miss};
             char piece[512];
             int n = 0;
             double t = now();
@@ -3349,11 +3352,8 @@ int main(int argc, char **argv) {
                     cached_len = final_len;
                 }
             } else {
-                long long tot = m.hit + m.miss;
                 printf("\n\nprefill %d tok in %.2fs (%.1f tok/s)\n", np, tpre, np / tpre);
                 printf("decode  %d tok in %.2fs (%.2f tok/s)\n", n, el, n / el);
-                printf("expert cache: %.1f%% hit (%lld reads total, %d pinned/layer)\n",
-                       100.0 * m.hit / (tot ? tot : 1), tot, m.npin);
                 if (m.flash_check && m.flash_steps)
                     printf("flash head  : %lld/%lld argmax agree with the exact head "
                            "(%.1f%%)\n", m.flash_agree, m.flash_steps,
@@ -3361,6 +3361,7 @@ int main(int argc, char **argv) {
                 pin_save(&m);
             }
 
+            moe_log_cache(interactive ? stderr : stdout, cache_start, cache_split, (MoeCounts){m.hit, m.miss});
             if (!interactive) break;
         }
         free(cached_ids);

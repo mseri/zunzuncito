@@ -42,7 +42,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#include "q40.h"
+#include "moe_runtime.h"
 #include "g4tok.h"
 #include "kvarn.h"
 #include "gpu.h"
@@ -563,6 +563,7 @@ typedef struct {
     int moe_nu, moe_next, moe_chunk_n, moe_slots[128];
     float *gpu_g, *gpu_u, *gpu_d;
     /* Per-row CPU prefill scratch: avoids OpenMP fork/join for every row. */
+    int pending_input_rows;
     float *egate, *esx, *ehs;
     int8_t *exq, *ehq;
     int8_t *xq, *hq;
@@ -635,11 +636,9 @@ const int *rows, int nrows, const float *w, Buf *b) {
 #else
 #pragma omp parallel for schedule(static)
     for (int r = 0; r < nrows; r++) {
-        const float *x = X + (size_t)rows[r] * D;
-        int8_t *xq = b->exq + (size_t)r * (D + 64);
-        float *sx = b->esx + (size_t)r * (D / Q40_BLK + 8);
+        const int8_t *xq = b->exq + (size_t)rows[r] * D;
+        const float *sx = b->esx + (size_t)rows[r] * (D / Q40_BLK);
         float *gate = b->egate + (size_t)r * (MI + 64);
-        q40_quant_act(x, xq, sx, D);
         for (int o = 0; o < MI; o++) gate[o] = gelu_tanh(q40_dot(G + (size_t)o * grb, xq, sx, D)) * q40_dot(U + (size_t)o * grb, xq, sx, D);
         q40_quant_act(gate, b->ehq + (size_t)r * (MI + 64), b->ehs + (size_t)r * (MI / Q40_BLK + 8), MI);
     }
@@ -660,6 +659,9 @@ static void expert_apply(M *m, const uint8_t *blob, const float *X, float *OUT,
     const uint8_t *G = blob, *U = blob + m->gate_b, *Dn = blob + 2 * m->gate_b;
     size_t grb = q40_row_bytes(D), drb = q40_row_bytes(MI);
     if (!g_use_gpu && nrows > 1) {
+#ifndef COLI_F32ACT
+        moe_prepare_q8(X, &b->pending_input_rows, D, b->exq, b->esx);
+#endif
         expert_apply_batch_cpu(m, G, U, Dn, grb, drb, X, OUT, rows, nrows, w, b);
         return;
     }
@@ -683,7 +685,9 @@ static void expert_apply(M *m, const uint8_t *blob, const float *X, float *OUT,
             /* any decline above: fall through to the CPU path for this row */
         }
 #ifndef COLI_F32ACT
-        q40_quant_act(x, b->xq, b->sx, D);
+        moe_prepare_q8(X, &b->pending_input_rows, D, b->exq, b->esx);
+        const int8_t *xq = b->exq + (size_t)rows[r] * D;
+        const float *sx = b->esx + (size_t)rows[r] * (D / Q40_BLK);
 #endif
         #pragma omp parallel for schedule(static)
         for (int o = 0; o < MI; o++) {
@@ -691,8 +695,8 @@ static void expert_apply(M *m, const uint8_t *blob, const float *X, float *OUT,
             float g = q40_dot_f32(G + (size_t)o * grb, x, D);
             float u = q40_dot_f32(U + (size_t)o * grb, x, D);
 #else
-            float g = q40_dot(G + (size_t)o * grb, b->xq, b->sx, D);
-            float u = q40_dot(U + (size_t)o * grb, b->xq, b->sx, D);
+            float g = q40_dot(G + (size_t)o * grb, xq, sx, D);
+            float u = q40_dot(U + (size_t)o * grb, xq, sx, D);
 #endif
             b->gate[o] = gelu_tanh(g) * u;
         }
@@ -753,6 +757,7 @@ Layer *L = &m->L[li];
 int D = c->hidden, K = c->topk;
 for (int s = 0; s < S; s++)
     route_row(m, li, residual + (size_t)s * D, b->eidx + s * K, b->ewt + s * K, b);
+b->pending_input_rows = S;
 b->moe_nu = 0;
 for (int s = 0; s < S; s++) for (int j = 0; j < K; j++) {
 int e = b->eidx[s * K + j], seen = 0;
@@ -3224,6 +3229,7 @@ static int g4_serve_chat(G4ServerContext *ctx, int fd, jval *root) {
     while (common < ctx->cached_len && common < np && ctx->cached_ids[common] == ids[common]) common++;
     /* Timed over the tokens actually pushed through the model, so a prompt served mostly
      * from the cached prefix does not report an inflated prefill rate. */
+    MoeCounts cache_start = {m->hit, m->miss};
     int prefilled; double t_prefill = samosa_now();
     if (common == np && np > 0) {
         /* The cached logits are not retained; replay the final token only. */
@@ -3233,6 +3239,7 @@ static int g4_serve_chat(G4ServerContext *ctx, int fd, jval *root) {
         prefilled = np - common;
         forward(m, ids + common, np - common, common, logits, 1, ctx->buffers);
     }
+    MoeCounts cache_split = {m->hit, m->miss};
     t_prefill = samosa_now() - t_prefill;
     samosa_keepalive_stop(&keepalive);
     double t_decode = samosa_now();
@@ -3320,6 +3327,7 @@ static int g4_serve_chat(G4ServerContext *ctx, int fd, jval *root) {
         ok=ok&&n>0&&g4_string_append(&body,suffix,(size_t)n)&&samosa_http_headers(fd,200,"application/json",body.len,NULL)&&samosa_send_all(fd,body.data,body.len);
         free(body.data); (void)ok;
     }
+    moe_log_cache(stderr, cache_start, cache_split, (MoeCounts){m->hit, m->miss});
     samosa_log_generation(prefilled, t_prefill, generated, t_decode);
     oai_tool_calls_free(&calls); free(leading.data);
     int final_len = np + generated;
@@ -3787,9 +3795,9 @@ int main(int argc, char **argv) {
         }
 
         double tpre = 0;
-        long long pre_reads = 0;
 
         for (;;) {
+            MoeCounts cache_start = {m.hit, m.miss};
             if (interactive) {
                 /* Use a positional prompt as the first turn when --chat is explicit;
                  * subsequent turns are read from stdin. */
@@ -3859,9 +3867,9 @@ int main(int argc, char **argv) {
                 double t0p = now();
                 forward(&m, ids, np, 0, logits, 1, b);
                 tpre = now() - t0p;
-                pre_reads = m.hit + m.miss;
             }
 
+            MoeCounts cache_split = {m.hit, m.miss};
             char piece[512];
             int n = 0, steps = 0, acc_tot = 0;
             float *dlog = dpath ? xmalloc(sizeof(float) * c->vocab) : NULL;
@@ -4035,16 +4043,12 @@ int main(int argc, char **argv) {
                 }
             } else {
                 /* One-shot: print stats. */
-                long long tot = m.hit + m.miss;
-                printf("\n\nprefill %d tok in %.2fs (%.1f tok/s, %lld expert reads)\n",
-                       np, tpre, np / tpre, pre_reads);
+                printf("\n\nprefill %d tok in %.2fs (%.1f tok/s)\n", np, tpre, np / tpre);
                 printf("decode  %d tok in %.2fs (%.2f tok/s)\n", n, el, n / el);
                 if ((dpath || use_mtp || use_dflash) && steps)
                     printf("speculation: %.1f%% acceptance, %.2f tok/target-forward\n",
                            100.0 * acc_tot / (double)(steps * draft),
                            n / (double)steps);
-                printf("expert cache: %.1f%% hit (%lld reads total, %d pinned/layer)\n",
-                       100.0 * m.hit / (tot ? tot : 1), tot, m.npin);
                 if (m.flash_check && m.flash_steps)
                     printf("flash head  : %lld/%lld argmax agree with the exact head "
                            "(%.1f%%), max |probed - exact| = %.3g\n",
@@ -4055,6 +4059,7 @@ int main(int argc, char **argv) {
 
             free(dlog); free(dbuf); free(mlog); free(mbuf);
 
+            moe_log_cache(interactive ? stderr : stdout, cache_start, cache_split, (MoeCounts){m.hit, m.miss});
             if (!interactive) break;
         }
         free(cached_ids);

@@ -69,7 +69,9 @@ endif
 CFLAGS  ?= $(OPT) $(WARN) $(ARCHFLAGS) $(OMPFLAGS) $(METAL_CFLAGS) -I.
 LDFLAGS ?= -lm -lpthread $(OMPLIBS) $(METAL_LDFLAGS)
 
-all: gemma4 lfm25 maple ling
+all: gemma4 lfm25 maple ling minicpm5
+
+gemma4 gemma4-exact lfm25 lfm25-exact minicpm5 minicpm5-exact ling ling-exact maple maple-exact test_minicpm5_sampling: moe_runtime.h
 
 # -fno-objc-arc on purpose: ARC forbids Objective-C pointers as C-struct members, and
 # the pointer->MTLBuffer map needs exactly that. Manual retain, and nothing is ever
@@ -92,6 +94,12 @@ gemma4-exact: gemma4.c q40.h g4tok.h kvarn.h gpu.h $(METAL_OBJ)
 LFM_DEPS = lfm25.c q40.h lfmtok.h kvarn.h gpu.h openai_http.h openai_json.h
 LFM_CFLAGS = $(OPT) $(WARN) $(ARCHFLAGS) $(OMPFLAGS) $(METAL_CFLAGS) -I.
 LFM_LDFLAGS = -lm -lpthread $(OMPLIBS) $(METAL_LDFLAGS)
+
+minicpm5: minicpm5.c $(LFM_DEPS) $(METAL_OBJ)
+	$(CC) $(LFM_CFLAGS) minicpm5.c $(METAL_OBJ) -o $@ $(LFM_LDFLAGS)
+
+minicpm5-exact: minicpm5.c $(LFM_DEPS) $(METAL_OBJ)
+	$(CC) $(LFM_CFLAGS) -DCOLI_F32ACT minicpm5.c $(METAL_OBJ) -o $@ $(LFM_LDFLAGS)
 
 lfm25: $(LFM_DEPS) $(METAL_OBJ)
 	$(CC) $(LFM_CFLAGS) lfm25.c $(METAL_OBJ) -o $@ $(LFM_LDFLAGS)
@@ -185,6 +193,7 @@ check-lfm25: lfm25 lfm25-exact test_lfmtok
 	$(PYTHON) tools/lfmtok_check.py ./lfm ./lfm-ct/tok.bin
 	$(PYTHON) tools/convert_lfm25.py --fixture --ctx 64 --ram 8 --expert-edge 1 $(LFMFIX)
 	$(PYTHON) tools/lfm25_oracle.py $(LFMFIX)
+	$(PYTHON) tests/check_cache_plan.py lfm25 $(LFMFIX)
 	./lfm25-exact $(LFMFIX) --check            # engine vs oracle, must be ~1e-6
 	./lfm25-exact $(LFMFIX) --check --nobatch  # batched == sequential
 	./lfm25       $(LFMFIX) --check            # int8-activation build
@@ -226,6 +235,7 @@ LINGFIX ?= /tmp/lingfix
 check-ling: ling ling-exact test_lfmtok
 	$(PYTHON) tools/convert_ling.py --fixture --ctx 64 --ram 8 $(LINGFIX)
 	$(PYTHON) tools/ling_oracle.py $(LINGFIX)
+	$(PYTHON) tests/check_cache_plan.py ling $(LINGFIX)
 	./ling-exact $(LINGFIX) --check            # engine vs oracle, must be ~1e-6
 	./ling-exact $(LINGFIX) --check --nobatch  # batch-union == sequential
 	./ling-exact $(LINGFIX) --check --pin 3    # pinning must not change the logits
@@ -239,8 +249,15 @@ check-ling: ling ling-exact test_lfmtok
 	   $(PYTHON) tools/lfmtok_check.py ./ling-tiny-fp8 $(LINGFIX)/tok.bin; \
 	 else echo "skipping the tokenizer check: no ./ling-tiny-fp8"; fi
 
+test_minicpm5_sampling: tests/test_minicpm5_sampling.c minicpm5.c $(LFM_DEPS) $(METAL_OBJ)
+	$(CC) $(LFM_CFLAGS) $< $(METAL_OBJ) -o $@ $(LFM_LDFLAGS)
+
+check-minicpm5: minicpm5 minicpm5-exact test_minicpm5_sampling
+	./test_minicpm5_sampling
+	$(PYTHON) tests/check_minicpm5.py
+
 clean:
-	rm -f gemma4 gemma4-exact lfm25 lfm25-exact maple maple-exact ling ling-exact \
+	rm -f minicpm5 minicpm5-exact test_minicpm5_sampling gemma4 gemma4-exact lfm25 lfm25-exact maple maple-exact ling ling-exact \
 	      test_q40 test_kvarn test_metal_sim test_lfmtok test_tq2 metal.o
 
-.PHONY: all check check-lfm25 check-maple check-ling clean
+.PHONY: all check check-lfm25 check-maple check-ling check-minicpm5 clean

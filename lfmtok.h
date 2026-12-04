@@ -29,7 +29,7 @@ typedef struct {
      * between the two checkpoints, and getting it wrong renumbers every multi-digit
      * number in the prompt, so the converter writes it rather than the engine
      * assuming it. */
-    int32_t digit_max;
+    int32_t digit_max, isolated_digits;
     /* Codepoints whose NFC quick-check is not Yes -- i.e. the only ones NFC could
      * rewrite. Empty for tokenizers with no normaliser; see lfmtok_nfc_safe(). */
     LfmRange *qr;
@@ -163,7 +163,7 @@ static LfmTok *lfmtok_load(const char *path) {
      * tok.bin files load unchanged. */
     int v2;
     if (fread(magic, 1, 4, f) != 4 ||
-        (!(v2 = !memcmp(magic, "LFT2", 4)) && memcmp(magic, "LFTK", 4))) {
+        (!(v2 = !memcmp(magic, "LFT2", 4) || !memcmp(magic, "LFT3", 4)) && memcmp(magic, "LFTK", 4))) {
         fprintf(stderr, "%s: bad magic\n", path); fclose(f); return NULL;
     }
     LfmTok *t = calloc(1, sizeof *t);
@@ -177,6 +177,7 @@ static LfmTok *lfmtok_load(const char *path) {
     t->n_vocab = nv; t->n_merges = nm; t->n_special = ns;
     t->n_lrange = nl; t->n_nrange = nn; t->n_qcrange = nq;
     t->ignore_merges = ig; t->bos = bos; t->eos = eos; t->digit_max = dmax;
+    t->isolated_digits = !memcmp(magic, "LFT3", 4);
 
     t->tok = calloc(nv, sizeof(char *));
     t->tlen = calloc(nv, sizeof(uint16_t));
@@ -401,7 +402,10 @@ static int lfm_split_one(const LfmTok *t, const uint32_t *cp, int n, int i) {
             k++;
         }
         if (last_nl > 0) return last_nl;
-        if (k > 1 && i + k < n) return k - 1;
+        if (k > 1 && i + k < n) {
+            if (t->isolated_digits && lfm_is_number(t, cp[i+k])) return k;
+            return k - 1;
+        }
         if (k > 0) return k;
     }
 

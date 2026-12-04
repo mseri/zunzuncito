@@ -54,7 +54,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#include "q40.h"
+#include "moe_runtime.h"
 #include "tq2.h"
 #include "gpu.h"
 #include "lfmtok.h"
@@ -548,6 +548,7 @@ typedef struct {
     Act act;                          /* batched activations for matmul */
     Act eact;                         /* per-expert-row activations */
     Act hact;                         /* expert hidden -> down_proj */
+    int pending_input_rows;
     int moe_nu, moe_chunk_n, moe_prefetch, moe_slots[MAXEXPERTS];
     float *egate;                     /* [S, moe_inter] clamped SwiGLU hidden */
     int *eidx;        /* [S * topk] chosen expert per (row, slot) */
@@ -660,18 +661,16 @@ static void expert_apply(M *m, const uint8_t *blob, const float *X, float *OUT,
             OUT[(size_t)rows[r] * D + o] +=
                 w[r] * w_dot_f32(&Dn, o, b->egate + (size_t)r * MI);
 #else
-    /* quantise each participating activation row once, up front */
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < nrows; r++)
-        b->eact.tot[r] = tq2_quant_act(X + (size_t)rows[r] * D,
-                                       b->eact.q + (size_t)r * D,
-                                       b->eact.s + (size_t)r * (D / Q40_BLK), D);
+    if (b->pending_input_rows) {
+        act_quant(&b->eact, X, b->pending_input_rows, D);
+        b->pending_input_rows = 0;
+    }
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < MI; o++)
         for (int r = 0; r < nrows; r++) {
-            const int8_t *xq = b->eact.q + (size_t)r * D;
-            const float *sx = b->eact.s + (size_t)r * (D / Q40_BLK);
-            float t = b->eact.tot[r];
+            const int8_t *xq = b->eact.q + (size_t)rows[r] * D;
+            const float *sx = b->eact.s + (size_t)rows[r] * (D / Q40_BLK);
+            float t = b->eact.tot[rows[r]];
             float g = w_dot(&G, o, xq, sx, t), u = w_dot(&U, o, xq, sx, t);
             if (g > CL) g = CL;
             u = u < -CL ? -CL : (u > CL ? CL : u);
@@ -744,6 +743,7 @@ static void moe_start(M *m, int li, const float *X, float *out, int S, Buf *b) {
     matmul(b->rlog, &m->L[li].router, X, S, &b->act);
     for (int s = 0; s < S; s++)
         route_row(m, b->rlog + (size_t)s * E, b->eidx + s * K, b->ewt + s * K);
+    b->pending_input_rows = S;
     b->moe_nu = 0;
     for (int s = 0; s < S; s++) for (int j = 0; j < K; j++) {
         int e = b->eidx[s * K + j], seen = 0;
@@ -1367,9 +1367,11 @@ static Buf *bufs(M *m, int Smax) {
     b->tmp  = xmalloc(sizeof(float) * ((size_t)Smax * D + 64));
     b->cy   = xmalloc(sizeof(float) * ((size_t)Smax * D + 64));
     act_alloc(&b->act, Smax, cmax);
-    act_alloc(&b->eact, Smax * K, D);
-    act_alloc(&b->hact, Smax * K, MI);
-    b->egate = xmalloc(sizeof(float) * ((size_t)Smax * K * MI + 64));
+    /* One token cannot select the same expert twice. The gate and down
+     * scratch are reused when moving to the next expert. */
+    act_alloc(&b->eact, Smax, D);
+    act_alloc(&b->hact, Smax, MI);
+    b->egate = xmalloc(sizeof(float) * ((size_t)Smax * MI + 64));
     b->rlog = xmalloc(sizeof(float) * ((size_t)Smax * c->n_experts + 64));
     b->eidx = xmalloc(sizeof(int) * (size_t)Smax * K);
     b->ewt  = xmalloc(sizeof(float) * (size_t)Smax * K);
@@ -1881,6 +1883,7 @@ static int mp_serve_chat(MapleServerContext *ctx, int fd, jval *root) {
     while (common < ctx->cached_len && common < np && ctx->cached_ids[common] == ids[common]) common++;
     /* Timed over the tokens actually pushed through the model, so a prompt served mostly
      * from the cached prefix does not report an inflated prefill rate. */
+    MoeCounts cache_start = {m->hit, m->miss};
     int prefilled = np; double t_prefill = samosa_now();
     if (common > 0 && common == ctx->cached_len && common < np) {
         prefilled = np - common;
@@ -1888,6 +1891,7 @@ static int mp_serve_chat(MapleServerContext *ctx, int fd, jval *root) {
     }
     else
         forward(m, ids, np, 0, logits, 1, ctx->buffers);
+    MoeCounts cache_split = {m->hit, m->miss};
     t_prefill = samosa_now() - t_prefill;
     samosa_keepalive_stop(&keepalive);
     double t_decode = samosa_now();
@@ -1991,6 +1995,7 @@ static int mp_serve_chat(MapleServerContext *ctx, int fd, jval *root) {
         ok=ok&&n>0&&mp_string_append(&body,suffix,(size_t)n)&&samosa_http_headers(fd,200,"application/json",body.len,NULL)&&samosa_send_all(fd,body.data,body.len);
         free(body.data); (void)ok;
     }
+    moe_log_cache(stderr, cache_start, cache_split, (MoeCounts){m->hit, m->miss});
     samosa_log_generation(prefilled, t_prefill, generated, t_decode);
     oai_tool_calls_free(&calls); free(leading.data);
     int final_len = np + generated;
@@ -2431,6 +2436,7 @@ int main(int argc, char **argv) {
         double tpre = 0;
 
         for (;;) {
+            MoeCounts cache_start = {m.hit, m.miss};
             if (interactive) {
                 char line[4096];
                 const char *user_text;
@@ -2482,6 +2488,7 @@ int main(int argc, char **argv) {
                 tpre = now() - t0p;
             }
 
+            MoeCounts cache_split = {m.hit, m.miss};
             char piece[512];
             int n = 0;
             double t = now();
@@ -2537,14 +2544,12 @@ int main(int argc, char **argv) {
                     cached_len = final_len;
                 }
             } else {
-                long long tot = m.hit + m.miss;
                 printf("\n\nprefill %d tok in %.2fs (%.1f tok/s)\n", np, tpre, np / tpre);
                 printf("decode  %d tok in %.2fs (%.2f tok/s)\n", n, el, n / el);
-                printf("expert cache: %.1f%% hit (%lld reads total, %d pinned/layer)\n",
-                       100.0 * m.hit / (tot ? tot : 1), tot, m.npin);
                 pin_save(&m);
             }
 
+            moe_log_cache(interactive ? stderr : stdout, cache_start, cache_split, (MoeCounts){m.hit, m.miss});
             if (!interactive) break;
         }
         free(cached_ids);
